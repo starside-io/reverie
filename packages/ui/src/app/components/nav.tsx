@@ -10,9 +10,9 @@ import type { ReviewResult } from "@/types";
 
 /**
  * The side rail: the screens, with the review count as a plain number beside
- * its link. No chip, no dot: a number is enough. At the foot, above the
- * Settings link, one line when a plugin update is out (UpdateLine), where
- * Fellowship puts its update button.
+ * its link. No chip, no dot: a number is enough. Settings sits in the list
+ * with the other screens, as in Fellowship. At the foot, one line when a
+ * plugin update is out (UpdateLine), where Fellowship puts its update button.
  */
 
 const LINKS: Array<{ route: Route; label: string; icon: typeof BookOpen }> = [
@@ -22,9 +22,8 @@ const LINKS: Array<{ route: Route; label: string; icon: typeof BookOpen }> = [
   { route: { name: "review" }, label: "Review", icon: Inbox },
   { route: { name: "recall" }, label: "Recall inspector", icon: Search },
   { route: { name: "desk" }, label: "Front desk", icon: ConciergeBell },
+  { route: { name: "settings" }, label: "Settings", icon: Settings },
 ];
-
-const SETTINGS: Route = { name: "settings" };
 
 export function Rail({ current }: { current: Route }) {
   const onLink = useLinkHandler();
@@ -70,20 +69,6 @@ export function Rail({ current }: { current: Route }) {
 
       <div className="mt-auto space-y-2 px-2 pt-3">
         <UpdateLine />
-        <a
-          href={hrefOf(SETTINGS)}
-          onClick={onLink}
-          aria-current={current.name === "settings" ? "page" : undefined}
-          className={cn(
-            "flex items-center gap-2.5 rounded-md px-2.5 py-2 text-sm",
-            current.name === "settings"
-              ? "bg-sidebar-accent text-sidebar-accent-foreground font-medium"
-              : "text-muted-foreground hover:bg-sidebar-accent/60",
-          )}
-        >
-          <Settings className="size-4" aria-hidden />
-          <span className="flex-1">Settings</span>
-        </a>
       </div>
 
       <div className="flex items-center justify-between p-3 px-4">
