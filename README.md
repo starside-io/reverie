@@ -17,6 +17,11 @@ one person and the assistants that work for them: what happened, what you
 decided, what you prefer and how you like things done, findable by when it
 happened and by what it touches.
 
+Reverie shares its foundation with
+[plugin-seed](https://github.com/starside-io/plugin-seed), the template for
+local-first plugins: one SQLite file, a local host, an MCP server, a desktop app
+and a UI shell. Start there to build your own.
+
 ---
 
 ### Why *Reverie*?
@@ -209,4 +214,4 @@ Apache 2.0. See [LICENSE](LICENSE).
 
 ---
 
-Made with ❤ by [starside.io](https://starside.io) · [github.com/starside-io/reverie](https://github.com/starside-io/reverie)
+Made with ❤ by [starside.io](https://starside.io) · [github.com/starside-io/reverie](https://github.com/starside-io/reverie) · built on [plugin-seed](https://github.com/starside-io/plugin-seed)
