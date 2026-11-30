@@ -2,7 +2,7 @@
   "id": "memory",
   "namespacedId": "reverie.memory",
   "name": "Reverie",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "A local-first memory library: what one person wants kept, shelved in sections, ordered in time by call number, cross-referenced by tag, and linked to the people module when people are involved.",
   "schemaVersion": 1,
   "permissions": {

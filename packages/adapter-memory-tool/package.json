@@ -1,6 +1,6 @@
 {
   "name": "@reverie/adapter-memory-tool",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "private": true,
   "description": "A backend for Anthropic's client-side memory tool (memory_20250818): the library as files under /memories, every command mapped onto a registry tool. Plain data in, data out. Touches no real file.",
   "license": "Apache-2.0",

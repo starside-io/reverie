@@ -1,6 +1,6 @@
 {
   "name": "@reverie/core",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "private": true,
   "description": "The memory module: schemas, tools, domain logic and the silo schema. Knows nothing about a host beyond its ports.",
   "license": "Apache-2.0",
