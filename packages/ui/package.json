@@ -1,6 +1,6 @@
 {
   "name": "@reverie/ui",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "private": true,
   "description": "The standalone shell: library, memory page, review, recall inspector, timeline, tags and front desk. Talks to the core through POST /rpc and nothing else.",
   "license": "Apache-2.0",

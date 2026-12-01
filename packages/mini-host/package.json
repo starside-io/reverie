@@ -1,6 +1,6 @@
 {
   "name": "@reverie/mini-host",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "private": true,
   "description": "The standalone host: the ports, POST /rpc and the stdio MCP server, in one Node process that owns the SQLite file.",
   "license": "Apache-2.0",
