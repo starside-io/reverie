@@ -13,6 +13,7 @@ import type {
 import { openHostDb, resolveHostDbPath, type HostDb } from "./host-db.js";
 import type { EmbedderSettings } from "./models/index.js";
 import { HostStore, createPorts, type EmbeddingHook } from "./ports/index.js";
+import { newerSchemaCheck, refuseWritesWhen } from "./write-guard.js";
 
 /**
  * The mini-host itself: one process, two SQLite files, one module.
@@ -82,6 +83,11 @@ export async function startMiniHost(options: MiniHostOptions = {}): Promise<Mini
       `Warning: ${migration.changed.join(", ")} changed since it was applied to ${siloPath}.\n`,
     );
   }
+  if (migration.unknown.length > 0) {
+    process.stderr.write(
+      `Warning: a newer Reverie applied ${migration.unknown.join(", ")} to ${siloPath}. This version only reads until it is updated.\n`,
+    );
+  }
 
   // openSilo asserts the pragmas and refuses a file where foreign keys are off.
   const silo = await storage.openSilo({ path: siloPath });
@@ -105,7 +111,8 @@ export async function startMiniHost(options: MiniHostOptions = {}): Promise<Mini
     ...(options.models ? { models: options.models } : {}),
     ...(options.transcripts === false ? { transcripts: false } : {}),
   });
-  const api = activate(ports);
+  // A newer Reverie can migrate these files at any time; from then on this one only reads.
+  const api = refuseWritesWhen(activate(ports), [newerSchemaCheck(silo)]);
 
   return {
     api,

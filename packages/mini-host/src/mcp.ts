@@ -18,7 +18,7 @@ import {
 import { startMiniHost, type MiniHost, type MiniHostOptions } from "./host.js";
 import { DEFAULT_PORT } from "./server.js";
 import { sessionFromEnvironment } from "./session.js";
-import { REVERIE_VERSION } from "./version.js";
+import { REVERIE_VERSION, staleNotice, staleServer, type StaleServer } from "./version.js";
 
 /**
  * The stdio MCP server: the second transport over the one registry.
@@ -116,6 +116,8 @@ export interface McpServerOptions {
     env?: NodeJS.ProcessEnv;
     open?: () => Promise<void>;
   };
+  /** Whether a newer Reverie is on disk than this process runs. A seam for tests. */
+  staleness?: () => StaleServer | null;
 }
 
 /**
@@ -162,7 +164,10 @@ export function createMcpServer(host: MiniHost, options: McpServerOptions = {}):
     ],
   }));
 
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  const staleness = options.staleness ?? (() => staleServer());
+  server.setRequestHandler(CallToolRequestSchema, async (request) => withNotice(await callTool(request), staleness));
+
+  async function callTool(request: { params: { name: string; arguments?: Record<string, unknown> } }): Promise<ToolResult> {
     const hostTool = hostTools.find((entry) => entry.name === request.params.name);
     if (hostTool) return hostTool.run(request.params.arguments ?? {});
 
@@ -185,9 +190,26 @@ export function createMcpServer(host: MiniHost, options: McpServerOptions = {}):
             : String(error);
       return { isError: true, content: [{ type: "text" as const, text: message }] };
     }
-  });
+  }
 
   return server;
+}
+
+/**
+ * A server never reloads its code: an update leaves it on the version it
+ * started with until the app that started it quits for good. So every answer
+ * from one older than what is on disk carries a notice, and the assistant can
+ * tell the owner to restart. A check that fails says nothing.
+ */
+function withNotice(result: ToolResult, staleness: () => StaleServer | null): ToolResult {
+  let stale: StaleServer | null = null;
+  try {
+    stale = staleness();
+  } catch {
+    stale = null;
+  }
+  if (!stale) return result;
+  return { ...result, content: [...result.content, { type: "text", text: staleNotice(stale) }] };
 }
 
 type ToolResult = { isError?: boolean; content: Array<{ type: "text"; text: string }> };
