@@ -81,14 +81,14 @@ holds the people; Reverie holds what you keep of them and of everything else.
 Reverie ships as a Claude Code plugin with a bundled MCP server, and the same
 tools work over MCP from any assistant and any model.
 
-This repo is both a plugin and a single plugin marketplace:
+Install it from the [starside marketplace](https://github.com/starside-io/claude-plugins):
 
 ```bash
-claude plugin marketplace add /path/to/reverie
+/plugin marketplace add starside-io/claude-plugins
 ```
 
 ```bash
-/plugin install reverie@reverie
+/plugin install reverie@starside
 ```
 
 The first session after installing builds Reverie in the background, which
