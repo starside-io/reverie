@@ -1,6 +1,6 @@
 {
   "name": "@reverie/desktop",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "private": true,
   "description": "The double clickable app: a Tauri window over the same one process host the CLI runs.",
   "license": "Apache-2.0",

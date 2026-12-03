@@ -1,6 +1,6 @@
 {
   "name": "reverie",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "private": true,
   "description": "The standalone binary: serve, mcp and the maintenance commands over the mini-host.",
   "license": "Apache-2.0",

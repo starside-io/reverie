@@ -1,6 +1,6 @@
 {
   "name": "@reverie/connector-transcripts",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "private": true,
   "description": "Reads one Claude Code session transcript off disk and hands it over as turns: role, text, and the time when there is one.",
   "license": "Apache-2.0",
