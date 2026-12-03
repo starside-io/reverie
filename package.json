@@ -1,6 +1,6 @@
 {
   "name": "reverie",
-  "version": "0.0.4",
+  "version": "0.0.5",
   "private": true,
   "description": "Local-first memory library for one person and the assistants that work for them.",
   "license": "Apache-2.0",
