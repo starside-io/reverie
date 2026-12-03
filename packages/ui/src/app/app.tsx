@@ -2,6 +2,7 @@ import { Rail } from "@/app/components/nav";
 import { FrontDesk } from "@/app/screens/desk";
 import { Library } from "@/app/screens/library";
 import { Memory } from "@/app/screens/memory";
+import { Projects } from "@/app/screens/projects";
 import { RecallInspector } from "@/app/screens/recall";
 import { Review } from "@/app/screens/review";
 import { Settings } from "@/app/screens/settings";
@@ -25,6 +26,7 @@ export function App() {
         <div className="mx-auto w-full max-w-6xl p-6 lg:p-8">
           {route.name === "library" ? <Library section={route.section} shelf={route.shelf} /> : null}
           {route.name === "memory" ? <Memory key={route.call} call={route.call} /> : null}
+          {route.name === "projects" ? <Projects /> : null}
           {route.name === "timeline" ? <Timeline /> : null}
           {route.name === "tags" ? <Tags /> : null}
           {route.name === "review" ? <Review /> : null}

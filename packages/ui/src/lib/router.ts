@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 
 /**
- * The router: eight screens, so the History API and a few regular
+ * The router: nine screens, so the History API and a few regular
  * expressions rather than a dependency. Lifted from Fellowship's router.ts.
  *
  * A call number is part of the path as it is written, slashes and all:
@@ -12,6 +12,7 @@ import { useCallback, useEffect, useState } from "react";
 export type Route =
   | { name: "library"; section: string | null; shelf: string | null }
   | { name: "memory"; call: string }
+  | { name: "projects" }
   | { name: "timeline" }
   | { name: "tags" }
   | { name: "review" }
@@ -26,6 +27,7 @@ export function parseRoute(path: string): Route {
   const clean = decodeURI(path).replace(/\/+$/, "") || "/";
 
   if (clean === "/" || clean === "/library") return { name: "library", section: null, shelf: null };
+  if (clean === "/projects") return { name: "projects" };
   if (clean === "/timeline") return { name: "timeline" };
   if (clean === "/tags") return { name: "tags" };
   if (clean === "/review") return { name: "review" };
@@ -53,6 +55,8 @@ export function hrefOf(route: Route): string {
       return "/";
     case "memory":
       return `/memory/${route.call}`;
+    case "projects":
+      return "/projects";
     case "timeline":
       return "/timeline";
     case "tags":

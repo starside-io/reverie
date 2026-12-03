@@ -1,4 +1,4 @@
-import { BookOpen, CalendarRange, ConciergeBell, Inbox, Search, Settings, Tags } from "lucide-react";
+import { BookOpen, CalendarRange, ConciergeBell, FolderGit2, Inbox, Search, Settings, Tags } from "lucide-react";
 
 import { HourglassMark } from "@/app/components/logo";
 import { UpdateLine } from "@/app/components/updates";
@@ -17,6 +17,7 @@ import type { ReviewResult } from "@/types";
 
 const LINKS: Array<{ route: Route; label: string; icon: typeof BookOpen }> = [
   { route: { name: "library", section: null, shelf: null }, label: "Library", icon: BookOpen },
+  { route: { name: "projects" }, label: "Projects", icon: FolderGit2 },
   { route: { name: "timeline" }, label: "Timeline", icon: CalendarRange },
   { route: { name: "tags" }, label: "Tags", icon: Tags },
   { route: { name: "review" }, label: "Review", icon: Inbox },

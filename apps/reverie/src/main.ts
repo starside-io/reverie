@@ -18,6 +18,7 @@ import {
   liveHostLock,
   processAlive,
   resolveHostDbPath,
+  runAutoDream,
   runStdioServer,
   serveMiniHost,
   sessionFromEnvironment,
@@ -87,6 +88,14 @@ export const USAGE = `reverie <command>
   dream                    Whether a consolidation pass is due and how many
                            finished sessions wait for extraction. The library
                            never calls a model: an assistant runs both.
+        [--auto --session <id> [--folder <path>]]
+                           Auto dream one finished session, as the SessionEnd
+                           hook starts it: only when auto dream is on in
+                           Settings, the session waits for extraction, its
+                           folder is in a registered project and the filter
+                           passes. Drafts wait in review.
+        [--auto --pending] The idle fallback the SessionStart hook starts: a
+                           few waiting sessions in registered projects.
   eval                     Score recall on the fixture corpus (eval/corpus.json)
                            in a throwaway silo: full text alone, then with each
                            embedder. Scores, not gates. Touches no live file.
@@ -227,7 +236,7 @@ export async function run(argv: string[], io: Io = processIo): Promise<number> {
       });
 
     case "dream":
-      return dream(io);
+      return argv.includes("--auto") ? autoDream(argv, io) : dream(io);
 
     case "eval":
       return evalCommand(argv, io);
@@ -676,6 +685,37 @@ async function dream(io: Io): Promise<number> {
         "",
       ].join("\n"),
     );
+    return 0;
+  });
+}
+
+/**
+ * Auto dream, in the background: what the hooks start detached. Every check
+ * is made again here (the setting, the session still waiting, the project,
+ * the filter), so running it by hand is safe. One line per session on what
+ * became of it; the same outcome is recorded in host.db.
+ */
+async function autoDream(argv: string[], io: Io): Promise<number> {
+  const valueOf = (flag: string): string | null => {
+    const index = argv.indexOf(flag);
+    const value = index >= 0 ? argv[index + 1] : undefined;
+    return value && !value.startsWith("--") ? value : null;
+  };
+  const sessionId = valueOf("--session");
+  if (!argv.includes("--pending") && sessionId === null) {
+    io.err("reverie dream --auto takes --session <id> or --pending.\n");
+    return 2;
+  }
+  return withHost(io, async (host) => {
+    const outcomes = await runAutoDream(
+      host,
+      sessionId !== null ? { mode: "session", sessionId, folder: valueOf("--folder") } : { mode: "pending" },
+      { env: io.env },
+    );
+    if (outcomes.length === 0) io.out("Auto dream is off, or nothing was waiting.\n");
+    for (const entry of outcomes) {
+      io.out(`${entry.session}  ${entry.outcome}${entry.queued !== undefined ? `, ${entry.queued} queued for review` : ""}\n`);
+    }
     return 0;
   });
 }

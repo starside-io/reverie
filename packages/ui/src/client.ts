@@ -15,8 +15,9 @@
  * memory.decide instead, since the host route takes no parts.
  *
  * The other calls that leave /rpc are the host's own, not the module's: the
- * opt-in plugin update check (/host/updates) and the desktop app
- * (/host/app), behind the Settings screen and the rail line. Lifted from
+ * opt-in plugin update check (/host/updates), the opt-in auto dream
+ * settings (/host/dream) and the desktop app (/host/app), behind the
+ * Settings screen and the rail line. Lifted from
  * Fellowship's client.ts. Their writes are JSON posts, as /rpc is.
  */
 
@@ -228,5 +229,28 @@ export const updates = {
   async installApp(): Promise<AppInstallResult> {
     const answer = await hostPost<AppInstallResult>("/host/app/install", {});
     return answer.body ?? { ok: false, message: `The host answered ${answer.status}`, version: null };
+  },
+};
+
+/** Auto dream. Mirrors DreamSettings in mini-host's dream/settings.ts. */
+export type DreamProvider = "claude-cli" | "ollama";
+
+export interface DreamSettings {
+  auto: boolean;
+  provider: DreamProvider;
+  ollamaUrl: string;
+  ollamaModel: string | null;
+}
+
+export const dream = {
+  settings: () => hostGet<DreamSettings>("/host/dream"),
+
+  /** Saves part of the settings. The host's refusal comes back as the error's message. */
+  async save(patch: Partial<DreamSettings>): Promise<DreamSettings> {
+    const answer = await hostPost<DreamSettings & { error?: string }>("/host/dream/settings", patch);
+    if (!answer.body || answer.status !== 200) {
+      throw new Error(answer.body?.error ?? `The host answered ${answer.status}`);
+    }
+    return answer.body;
   },
 };

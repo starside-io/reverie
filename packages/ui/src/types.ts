@@ -336,3 +336,30 @@ export interface ForgetResult {
   sourcesDeleted: number;
   tagsDeleted: number;
 }
+
+/** memory.projects */
+export interface ProjectEntry {
+  slug: string;
+  name: string;
+  repoUrl: string | null;
+  shelf: string | null;
+  tag: string | null;
+  description: string | null;
+  archived: boolean;
+  memoryCount: number;
+  localPaths: string[];
+}
+
+export interface ProjectsResult {
+  projects: ProjectEntry[];
+  current: { slug: string; via: "path" | "remote" } | null;
+  localPathsAvailable: boolean;
+}
+
+/** memory.draft_context with job extract and no session: the sessions waiting. */
+export interface ReadySessionsResult {
+  job: "extract";
+  ready: Array<{ session: string; notes: number; transcript: boolean }>;
+  transcripts: boolean;
+  incognito: boolean;
+}

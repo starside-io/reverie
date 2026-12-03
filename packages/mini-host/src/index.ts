@@ -12,3 +12,4 @@ export * from "./version.js";
 export * from "./verify.js";
 export * from "./models/index.js";
 export * from "./write-guard.js";
+export * from "./dream/index.js";

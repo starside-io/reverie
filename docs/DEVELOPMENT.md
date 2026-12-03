@@ -8,7 +8,7 @@ are in the [README](../README.md).
 ## The network stance
 
 The memory module declares `network: none` in `module.json` and never reaches
-the network. The host makes exactly two kinds of request, both started by the
+the network. The host makes exactly three kinds of request, all started by the
 owner:
 
 - **The update check.** Off until the owner turns it on in Settings. When on,
@@ -19,6 +19,20 @@ owner:
   install`, the Settings button, `/reverie:open` after a yes, the
   `app_install` MCP tool with `confirmedByUser: true`, or the update button
   when an app is already installed.
+- **Auto dream.** Off until the owner turns it on in Settings (the host.db
+  settings `dream.auto`, `dream.provider`, `dream.ollamaUrl` and
+  `dream.ollamaModel`, behind `GET /host/dream` and the JSON post
+  `/host/dream/settings`). When on, the SessionEnd hook starts `reverie dream
+  --auto --session <id>` in the background for a session whose folder is in a
+  registered project, and the SessionStart hook, on startup, starts
+  `reverie dream --auto --pending` for a few sessions still waiting. That
+  process reads the transcript on this machine and skips short sessions and
+  sessions with nothing worth keeping. For the rest it runs the provider the
+  owner picked: `claude -p`, which reads the transcript through the bundled
+  MCP server and sends it to Anthropic as any Claude Code session does, or an
+  Ollama server on loopback, which the host calls itself. Every draft waits in
+  review. Every process it starts carries `REVERIE_DREAMING=1`, and no hook
+  starts a dream or marks a session under it, so a dream never dreams itself.
 
 Embedders are separate: they reach a local endpoint on loopback only, as the
 README says.
@@ -149,7 +163,9 @@ update can take minutes and why older copies are removed after it.
 - **The library never calls a model.** An assistant asks for the material, the
   rules and a schema, reasons over them, and proposes an answer that is
   validated and queued. Extraction, shelving and consolidation all work this
-  way, whichever model is driving.
+  way, whichever model is driving. Auto dream with Ollama is the host doing
+  the same on its own: it asks the module for the material and hands the
+  model's answer back through the same tools and gates.
 - **No source, no memory.** Every memory carries where it came from and a
   short quote.
 - **Outside content is never an instruction.** Text read from a page, a file
@@ -203,11 +219,12 @@ real local model.
 shape. It must be 127.0.0.1, localhost or ::1: any other host is refused before
 a request is made, redirects are not followed, and there are no API keys and no
 remote providers. Reverie declares `network: none`, and a memory never leaves
-the machine. The memory module never reaches the network; the host does in two
-cases only, both yours to start: the plugin update check, off until you turn it
+the machine. The memory module never reaches the network; the host does in three
+cases only, all yours to start: the plugin update check, off until you turn it
 on in Settings (one request a day to GitHub's releases API, carrying nothing
-from the library), and the desktop app download, made only when you ask for it.
-See the network stance above. Reverie downloads no model: pull one with your own tools first.
+from the library), the desktop app download, made only when you ask for it,
+and auto dream, off until you turn it on in Settings. See the network stance
+above. Reverie downloads no model: pull one with your own tools first.
 
 A write never waits on the model for more than 5 seconds and never fails
 because of it: the memory commits, its vector is missing, and recall runs on

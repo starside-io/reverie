@@ -71,10 +71,14 @@ holds the people; Reverie holds what you keep of them and of everything else.
 > **Privacy:** Reverie listens on 127.0.0.1 only, and a memory never leaves the
 > machine. It never calls an AI model: an assistant you choose does the
 > reasoning, and nothing it drafts is kept until you confirm it. The host
-> reaches the network in two cases only, both yours to start: the plugin update
-> check, off until you turn it on in Settings, and the desktop app download,
-> made only when you ask for it. Secrets such as keys, tokens and passwords are
-> refused at write.
+> reaches the network in three cases only, all yours to start: the plugin
+> update check, off until you turn it on in Settings; the desktop app download,
+> made only when you ask for it; and auto dream, off until you turn it on in
+> Settings. Auto dream drafts memories after a session in a registered project
+> ends, and the session's transcript is read by the provider you pick there:
+> the claude command, which sends it to Anthropic as any Claude Code session
+> does, or an Ollama server on this machine. Its drafts wait in review like any
+> other. Secrets such as keys, tokens and passwords are refused at write.
 
 ## Use it from an AI assistant
 

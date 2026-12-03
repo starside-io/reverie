@@ -1,13 +1,18 @@
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { storage, tools as coreTools, type SessionInfo } from "@reverie/core";
 import {
   AGENT_ENV,
   CLAUDE_SESSION_ID_ENV,
+  DREAMING_ENV,
   SESSION_ID_ENV,
   checkForUpdates,
   gitRemoteOf,
+  isDreaming,
+  readDreamSettings,
   readUpdatesEnabled,
   resolveHostDbPath,
   startMiniHost,
@@ -33,6 +38,20 @@ import {
  *   session-end    publishes host.session.ended with a pointer to the
  *                  transcript, so core marks the session ready for
  *                  extraction. Calls no model, stores no transcript text.
+ *                  When the owner turned auto dream on and the session's
+ *                  folder resolves to a registered project, it then starts
+ *                  `reverie dream --auto --session <id>` detached and
+ *                  returns at once; that process runs the filter and the
+ *                  provider (packages/mini-host/src/dream).
+ *
+ * Auto dream's idle fallback: on startup only, with auto dream on and
+ * sessions waiting for extraction, session-start also starts
+ * `reverie dream --auto --pending` detached, which dreams a few of the
+ * waiting sessions in registered projects. Its output is unchanged.
+ *
+ * The loop guard: a process an auto dream started carries REVERIE_DREAMING.
+ * Under it no hook starts a dream, and session-end marks nothing, so a
+ * headless dream run is never itself queued to be dreamed.
  *
  * Every hook reads Claude Code's hook JSON on stdin (session_id,
  * transcript_path, cwd, hook_event_name). Output is built in full and written
@@ -86,6 +105,43 @@ export interface HookIo {
   out(text: string): void;
   /** The update check's request, for a test. Defaults to the global fetch. */
   fetch?: typeof fetch;
+  /**
+   * Starts `reverie dream <args>` in the background, for a test. Defaults to
+   * a detached child process the hook does not wait for.
+   */
+  launchDream?: DreamLauncher;
+}
+
+export type DreamLauncher = (args: string[], options: { cwd: string; env: NodeJS.ProcessEnv }) => void;
+
+/** This binary's entry point, beside this file: cli.js once built, cli.ts under tsx. */
+function cliPath(): string {
+  const self = fileURLToPath(import.meta.url);
+  return join(dirname(self), self.endsWith(".ts") ? "cli.ts" : "cli.js");
+}
+
+/**
+ * The default launcher: a detached Node process running this binary's
+ * `dream` command, with REVERIE_DREAMING set so nothing it starts dreams
+ * again. Its output goes nowhere; what it did is recorded in host.db.
+ */
+export const launchDreamDetached: DreamLauncher = (args, options) => {
+  const child = spawn(process.execPath, [...process.execArgv, cliPath(), "dream", ...args], {
+    cwd: options.cwd,
+    env: { ...options.env, [DREAMING_ENV]: "1" },
+    detached: true,
+    stdio: "ignore",
+  });
+  child.once("error", () => undefined);
+  child.unref();
+};
+
+function launch(io: HookIo, args: string[], cwd: string): void {
+  try {
+    (io.launchDream ?? launchDreamDetached)(args, { cwd, env: io.env });
+  } catch {
+    // A dream that could not start is one the owner runs by hand.
+  }
 }
 
 function str(value: unknown): string | null {
@@ -224,6 +280,13 @@ async function libraryContext(io: HookIo, input: HookInput): Promise<string | nu
     // While incognito is on none can be read, so none is announced.
     const ready = config.incognito ? 0 : (await coreTools.shared.readyForExtraction(host.ports)).length;
 
+    // Auto dream's idle fallback: once per session, in the background. It
+    // adds nothing to what this hook says.
+    const source = str(input["source"]);
+    if (ready > 0 && (source === null || source === "startup") && !isDreaming(io.env) && readDreamSettings(host.store).auto) {
+      launch(io, ["--auto", "--pending"], session.folder ?? io.cwd);
+    }
+
     // An empty library says nothing: no memory, no owner line, no project
     // for this folder, nothing waiting. The library map alone (seeded
     // shelves, every count zero) is noise.
@@ -274,6 +337,9 @@ async function sessionEnd(io: HookIo, input: HookInput): Promise<string> {
   if (sessionId === null) return "";
   const transcript = str(input.transcript_path);
 
+  // A headless dream run ending: nothing to mark, nothing to dream.
+  if (isDreaming(io.env)) return "";
+
   await withHost(io.env, async (host) => {
     if (host.config().incognito) return;
     // Through the host, so core's listener does the marking: the pointer is
@@ -283,6 +349,14 @@ async function sessionEnd(io: HookIo, input: HookInput): Promise<string> {
       ...(transcript !== null && isAbsolute(transcript) ? { transcriptPath: transcript } : {}),
       ...(str(input["reason"]) ? { reason: str(input["reason"]) } : {}),
     });
+
+    // Auto dream, when the owner turned it on, for a session in a
+    // registered project only. Started detached: this hook does not wait.
+    if (!readDreamSettings(host.store).auto) return;
+    const session = hookSession(io, input);
+    const resolution = await coreTools.shared.resolveProjectFor(host.silo, session, host.ports.settings.localPaths);
+    if (resolution.project === null || session.folder === null) return;
+    launch(io, ["--auto", "--session", sessionId, "--folder", session.folder], session.folder);
   });
   // Claude Code discards a SessionEnd hook's output.
   return "";

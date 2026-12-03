@@ -105,7 +105,7 @@ describe("the UI's imports", () => {
     expect(offenders).toEqual([]);
   });
 
-  it("reaches the host only through /rpc, the review decision route, and the host's update and app routes", () => {
+  it("reaches the host only through /rpc, the review decision route, and the host's update, auto dream and app routes", () => {
     const paths = new Set<string>();
     for (const file of files) {
       for (const match of readFileSync(file, "utf8").matchAll(/`\$\{BASE\}(\/[a-z]+)/g)) paths.add(match[1] as string);
@@ -113,7 +113,7 @@ describe("the UI's imports", () => {
     expect([...paths].sort()).toEqual(["/host", "/rpc"]);
     // Code only, comments stripped: the /host routes client.ts actually calls.
     const client = stripComments(readFileSync(join(srcRoot, "client.ts"), "utf8"));
-    expect([...new Set(client.match(/\/host\/[a-z]+/g))].sort()).toEqual(["/host/app", "/host/review", "/host/updates"]);
+    expect([...new Set(client.match(/\/host\/[a-z]+/g))].sort()).toEqual(["/host/app", "/host/dream", "/host/review", "/host/updates"]);
   });
 });
 

@@ -1,6 +1,6 @@
 ---
 description: Draft memories from finished sessions, run a consolidation pass over Reverie, and queue what both propose
-argument-hint: [shelf, or a date range, to limit the consolidation pass]
+argument-hint: [shelf, or a date range, to limit the consolidation pass] or [session <id>, to draft from that one session only]
 allowed-tools:
   - Read
 ---
@@ -9,6 +9,11 @@ Two passes over Reverie. First, draft the memories worth keeping from every
 finished session still waiting for extraction. Then consolidate: find
 duplicates, contradictions and stale entries, and propose what to do about
 each, limited to the shelf or the dates in `$ARGUMENTS` when given.
+
+When `$ARGUMENTS` is `session <id>`, run the extraction for that one session
+only: skip step 1 below, go straight to step 2 with that id, and do not run
+the consolidation pass. Auto dream uses this form when it runs a headless
+dream after a session ends.
 
 ## If the tools are missing
 
@@ -40,6 +45,18 @@ transcript. Its session notes and its transcript turns are what to draft from.
    of the last page was refused, it keeps waiting: fix the draft and propose
    again. A page with nothing worth keeping is proposed with no candidates.
 5. Nothing is read while incognito is on. Say so and skip this part.
+
+### What is worth drafting
+
+- Only what is new and durable and worth keeping for later sessions: the
+  owner's preferences, corrections the owner gave, decisions that were made,
+  and procedures for how to work for the owner.
+- Not one-off task state (what was being debugged, which file was open, what
+  is left to do today), not anything the repository itself already records
+  (code, its docs, its commit history), and not anything already held as a
+  memory.
+- Zero drafts is a valid and common result. Propose the page with no
+  candidates.
 
 ## Consolidation
 

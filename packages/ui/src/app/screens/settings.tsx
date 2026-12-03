@@ -1,9 +1,11 @@
+import { AutoDreamCard } from "@/app/components/dream";
 import { PageHeader } from "@/app/components/page-header";
 import { DesktopAppCard, UpdatesCard } from "@/app/components/updates";
 
 /**
- * Settings: the opt-in plugin update check and the desktop app, nothing
- * else. Both are the host's (/host/updates, /host/app), not the module's.
+ * Settings: the opt-in plugin update check, opt-in auto dream and the
+ * desktop app, nothing else. All three are the host's (/host/updates,
+ * /host/dream, /host/app), not the module's.
  * The library's own config is still set through POST /host/config.
  */
 export function Settings() {
@@ -11,9 +13,10 @@ export function Settings() {
     <div className="space-y-6">
       <PageHeader
         title="Settings"
-        description="Everything here is local. Nothing in this app reaches the network by itself, apart from the update check below once you turn it on, and the desktop app download when you ask for it."
+        description="Everything here is local. Nothing in this app reaches the network by itself, apart from the update check and auto dream below once you turn them on, and the desktop app download when you ask for it."
       />
       <UpdatesCard />
+      <AutoDreamCard />
       <DesktopAppCard />
       <p className="text-muted-foreground text-xs">
         Reverie shares its foundation with{" "}

@@ -27,12 +27,13 @@ import {
   type UpdateOptions,
 } from "./updates.js";
 import { REVERIE_VERSION } from "./version.js";
+import { parseDreamPatch, readDreamSettings, writeDreamSettings } from "./dream/settings.js";
 
 /**
  * The HTTP surface: /rpc for the module, and /host for the things that belong
  * to the host rather than to the memory module: the review queue, the audit
- * log, the event feed, the config, the opt-in update check and the desktop
- * app install. Lifted from Fellowship's server.ts,
+ * log, the event feed, the config, the opt-in update check, the opt-in auto
+ * dream settings and the desktop app install. Lifted from Fellowship's server.ts,
  * without the media route, the avatar preview and the drafter routes, which
  * Reverie does not have. The built UI is served from disk when there is one
  * (uiDir, or REVERIE_UI_DIR), and every other path falls back to its
@@ -235,6 +236,23 @@ export function createApp(host: MiniHost, options: AppOptions = {}): Hono {
       app: { ...appSeams, ...(updateSeams.fetch ? { fetch: updateSeams.fetch } : {}) },
     });
     return context.json(result, result.ok ? 200 : 502);
+  });
+
+  /**
+   * Auto dream: off until the owner turns it on. When on, a finished session
+   * in a registered project is drafted from in the background by the provider
+   * picked here (see dream/run.ts). The settings live in host.db beside
+   * updates.check, and are changed only by a JSON post, as the update switch
+   * is.
+   */
+  hostRoutes.get("/dream", (context) => context.json(readDreamSettings(host.store)));
+
+  hostRoutes.post("/dream/settings", async (context) => {
+    if (!isJson(context.req.header("content-type"))) return context.json({ error: EXPECTED_JSON }, 415);
+    const body = (await context.req.json().catch(() => null)) as unknown;
+    const patch = parseDreamPatch(body);
+    if (typeof patch === "string") return context.json({ error: patch }, 400);
+    return context.json(writeDreamSettings(host.store, patch));
   });
 
   /**
