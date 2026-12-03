@@ -18,7 +18,11 @@
 // built app is not <version>.
 //
 // Order: bump the version everywhere (docs/DEVELOPMENT.md lists the files)
-// and commit, tag v<version>, push, create the GitHub release, then run this.
+// and commit, tag v<version>, push, create the GitHub release as a draft, then
+// run this. Once both files are on the release, this publishes the draft and
+// marks it latest. A release made public before the app is attached is
+// offered by the update check at once, and an install in that window updates
+// the plugin but finds no app to update to.
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -70,10 +74,22 @@ if (git("status", "--porcelain", "--untracked-files=no") !== "") {
   fail("The working tree has uncommitted changes, so a build here is not the tagged code.");
 }
 
+function releaseInfo() {
+  return JSON.parse(
+    execFileSync("gh", ["release", "view", tag, "--repo", REPO, "--json", "isDraft,assets"], { encoding: "utf8" }),
+  );
+}
+
+let release;
 try {
-  execFileSync("gh", ["release", "view", tag, "--repo", REPO], { stdio: "ignore" });
+  release = releaseInfo();
 } catch {
-  fail(`There is no ${tag} release on GitHub yet. Create it, then run this again.`);
+  fail(`There is no ${tag} release on GitHub yet. Create it as a draft, then run this again.`);
+}
+if (!release.isDraft) {
+  process.stdout.write(
+    `${tag} is already public, so the update check offers it before the app is attached. Next time, create it with --draft.\n`,
+  );
 }
 
 // The post-commit hook may still be building.
@@ -122,4 +138,14 @@ process.stdout.write(`Uploading ${name} (${(statSync(zip).size / 1e6).toFixed(0)
 execFileSync("gh", ["release", "upload", tag, zip, `${zip}.sha256`, "--clobber", "--repo", REPO], {
   stdio: "inherit",
 });
+
+// Publish only once both files are really there.
+const attached = new Set(releaseInfo().assets.map((asset) => asset.name));
+if (!attached.has(name) || !attached.has(`${name}.sha256`)) {
+  fail(`${name} or its .sha256 is missing from ${tag} after the upload. The release was left as it is.`);
+}
+if (release.isDraft) {
+  execFileSync("gh", ["release", "edit", tag, "--draft=false", "--latest", "--repo", REPO], { stdio: "inherit" });
+  process.stdout.write(`Published ${tag}.\n`);
+}
 process.stdout.write(`Done. sha256 ${hash}\n`);

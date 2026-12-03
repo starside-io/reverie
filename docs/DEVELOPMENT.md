@@ -88,9 +88,15 @@ Then, in order:
 1. Commit the bump. The post-commit hook (`git config core.hooksPath
    .githooks`) starts rebuilding Reverie.app in the background.
 2. Tag the commit `v<version>`, and push the commit and the tag.
-3. Publish a GitHub release on that tag. Not a draft and not a prerelease: the
-   update check only ever sees the latest published release.
-4. Attach the desktop app:
+3. Create the GitHub release on that tag as a draft, not a prerelease. The
+   update check never sees a draft, so no one is offered the version before its
+   app is attached:
+
+```bash
+gh release create v<version> --draft --title <version> --notes-file <notes>
+```
+
+4. Attach the desktop app and publish:
 
 ```bash
 pnpm release:app
@@ -104,7 +110,10 @@ with `pnpm desktop` if the app is missing, older than the commit or not the
 tagged version (or with `--build`), and refuses when the built app's
 `CFBundleShortVersionString` is not the tagged version. It then signs a copy of
 the bundle ad hoc, zips it with `ditto` into `.release/`, and uploads
-`Reverie-<version>-macos-arm64.zip` and its `.sha256` to the release.
+`Reverie-<version>-macos-arm64.zip` and its `.sha256` to the release. Once
+both are listed on the release, it publishes the draft and marks it latest.
+Run on a release that is already public, it uploads and says the release went
+out before its app.
 
 ## The desktop app from the plugin
 
