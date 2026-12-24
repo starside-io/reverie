@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { ConnectorsPort } from "../../../src/ports.js";
-import { EXTRACT_PAGE_MAX_CHARS, EXTRACT_PAGE_MAX_TURNS } from "../../../src/tools/shared/extraction.js";
+import {
+  EXTRACT_PAGE_MAX_CHARS,
+  EXTRACT_PAGE_MAX_TURNS,
+  pageRoom,
+  turnSize,
+} from "../../../src/tools/shared/extraction.js";
 import { endSession, readyForExtraction, transcriptPointers } from "../../../src/tools/shared/host-values.js";
 import { auditStrings, testHost, type TestHost } from "../../test-host.js";
 
@@ -174,7 +179,13 @@ describe("one finished session's material", () => {
     // Core names the session and the page, never a path.
     expect(double.pulls[0]).toEqual({
       connector: "transcripts",
-      cursor: { session: SESSION, offset: 0, maxTurns: EXTRACT_PAGE_MAX_TURNS, maxChars: EXTRACT_PAGE_MAX_CHARS },
+      // The room the page has left for turns once the note took its share.
+      cursor: {
+        session: SESSION,
+        offset: 0,
+        maxTurns: EXTRACT_PAGE_MAX_TURNS,
+        maxChars: pageRoom(EXTRACT_PAGE_MAX_CHARS, 0) - turnSize({ role: "note", text: NOTE, at: "2026-11-24T17:00:00.000Z" }),
+      },
     });
 
     // Proposing a page that is not the last keeps the session waiting.
@@ -186,6 +197,13 @@ describe("one finished session's material", () => {
     const second = await context(first.continuation as Record<string, unknown>);
     expect(second.material.turns.map((turn) => turn.text)).toEqual([TURNS[2]?.text, TURNS[3]?.text]);
     expect(second.session.notes).toBe(0);
+    // A later page leaves out what page 1 carried around its turns, and says so.
+    const later = second as unknown as Record<string, unknown>;
+    expect(later["schema"]).toBeUndefined();
+    expect(later["rules"]).toBeUndefined();
+    expect(second.prompt).toContain("follows the schema, the rules, the shelves and the tags of this session's first page (cursor 0)");
+    expect(second.prompt).not.toContain("Shelves (path, name, what goes there):");
+    expect(first.prompt).toContain("Shelves (path, name, what goes there):");
 
     // A quote from page one is not on page two.
     const wrongPage = await propose(second.target, [candidate(NOTE)]);

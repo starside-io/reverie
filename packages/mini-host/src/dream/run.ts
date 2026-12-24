@@ -92,6 +92,37 @@ const CLAUDE_OUTPUT_KEEP = 8 * 1024;
 export const CLAUDE_SIGNED_OUT =
   "The claude command is not signed in, so the Claude CLI provider cannot run. Run claude auth login in a terminal, then try again.";
 
+/**
+ * What a dream run's claude may print from one MCP tool, in tokens, unless
+ * the env already says. Claude Code's own default is about 25,000; an extract
+ * page is kept well under that (core's EXTRACT_PAGE_MAX_CHARS), and this is
+ * the margin past it, so a page a little over never reaches the run as a
+ * file it cannot read.
+ */
+export const DREAM_MCP_OUTPUT_TOKENS = "40000";
+
+/** The env var Claude Code reads for that cap. */
+export const MCP_OUTPUT_TOKENS_ENV = "MAX_MCP_OUTPUT_TOKENS";
+
+/**
+ * Ledger outcomes that settle a session: it was drafted from, every page was
+ * proposed with nothing worth keeping, or the filter found nothing worth
+ * reading. Anything else (failed, a bad answer, a skip for want of a project
+ * or a folder, a claim that never finished) is tried again by the next
+ * project dream. "ran", which 0.0.7 and earlier recorded for any claude run
+ * that exited 0 whether or not it proposed anything, settles nothing either:
+ * those sessions are read again.
+ */
+export const SETTLED_OUTCOMES: ReadonlySet<string> = new Set(["drafted", "nothing", "skipped:short", "skipped:no_signal", "skipped:dream_run"]);
+
+/** The outcome older versions recorded for a claude run that exited 0, extraction or not. Settles nothing. */
+export const UNVERIFIED_OUTCOME = "ran";
+
+/** True for an outcome that settles a session. */
+export function isSettledOutcome(outcome: string): boolean {
+  return SETTLED_OUTCOMES.has(outcome);
+}
+
 /** Words a claude run says when its sign-in is missing, expired or refused. */
 const CLAUDE_AUTH_FAILURE =
   /failed to authenticate|not (?:signed|logged) in|claude auth login|claude setup-token|invalid api key|oauth token (?:has )?expired|authentication_error|please run \/login/i;
@@ -145,7 +176,8 @@ export function claimDream(store: HostStore, sessionId: string, now: Date = new 
   let claimed = false;
   store.updateValues([DREAM_LEDGER_KEY], (current) => {
     const ledger = ledgerOf(current[DREAM_LEDGER_KEY]);
-    if (ledger[sessionId]) return {};
+    // A run older versions recorded as "ran" may have proposed nothing: it is claimed again.
+    if (ledger[sessionId] && ledger[sessionId].outcome !== UNVERIFIED_OUTCOME) return {};
     claimed = true;
     return { [DREAM_LEDGER_KEY]: capped({ ...ledger, [sessionId]: { at: now.toISOString(), outcome: "started" } }) };
   });
@@ -305,6 +337,8 @@ export interface ClaudeRunResult {
   code: number;
   /** The tail of what it wrote (stdout, then stderr), to say why it failed. */
   output?: string;
+  /** The tail of its stdout alone: with -p, in text mode, the model's final answer. */
+  stdout?: string;
   /** True when it was stopped for taking too long. */
   timedOut?: boolean;
   /** The spawn's own error, when claude could not be started. */
@@ -348,7 +382,8 @@ export const runClaude: ClaudeRunner = (claudePath, args, options) =>
         child.stdout?.destroy();
         child.stderr?.destroy();
         const output = [stdout.trim(), stderr.trim()].filter((part) => part.length > 0).join("\n");
-        resolve({ code: code ?? 1, ...(output ? { output } : {}), ...(timedOut ? { timedOut } : {}) });
+        const said = stdout.trim();
+        resolve({ code: code ?? 1, ...(output ? { output } : {}), ...(said ? { stdout: said } : {}), ...(timedOut ? { timedOut } : {}) });
       }, 100);
     });
   });
@@ -367,6 +402,46 @@ export function claudeDreamArgs(sessionId: string, runSessionId?: string): strin
     "--no-session-persistence",
     ...(runSessionId ? ["--session-id", runSessionId] : []),
   ];
+}
+
+/** What a failed:incomplete reason says when claude's answer cannot be read as words. */
+export const CLAUDE_NO_READABLE_ANSWER = "claude gave no readable answer.";
+
+/**
+ * True when text reads as words: mostly letters, digits, spaces and common
+ * punctuation, with a few words in it. Binary, escape codes or a dump of
+ * symbols does not.
+ */
+export function readableText(text: string): boolean {
+  if (text.length === 0) return false;
+  const plain = text.match(/[\p{L}\p{N}\s.,:;!?'"()\[\]{}\/@#%&*+=<>_~`|^$\\-]/gu)?.length ?? 0;
+  const words = text.match(/\p{L}{2,}/gu)?.length ?? 0;
+  return plain / text.length >= 0.9 && words >= 3;
+}
+
+/**
+ * Why a claude run that exited 0 still left the session waiting for
+ * extraction: the model's final answer (claude's stdout, which in -p text
+ * mode is that answer alone), on one line and trimmed, since it says what
+ * stopped it (a page too large, a tool it could not call). Escape codes and
+ * other control characters are taken out; an answer that is not words is
+ * never kept.
+ */
+export function claudeIncompleteReason(result: ClaudeRunResult): string {
+  const answer = (result.stdout ?? result.output ?? "")
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "")
+    .trim();
+  if (CLAUDE_AUTH_FAILURE.test(answer)) return CLAUDE_SIGNED_OUT;
+  if (!readableText(answer)) return CLAUDE_NO_READABLE_ANSWER;
+  return trimReason(answer);
+}
+
+/** The env a dream's claude runs with: the loop guard, and room for a page from an MCP tool unless the env already sets it. */
+export function claudeDreamEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base, [DREAMING_ENV]: "1" };
+  if ((env[MCP_OUTPUT_TOKENS_ENV]?.trim() ?? "").length === 0) env[MCP_OUTPUT_TOKENS_ENV] = DREAM_MCP_OUTPUT_TOKENS;
+  return env;
 }
 
 /** Why a claude run failed, in words: the sign-in message for a sign-in failure, else its own words, trimmed. */
@@ -390,7 +465,7 @@ export interface DreamDeps {
 
 export interface DreamOutcome {
   session: string;
-  /** started, drafted, nothing, empty, invalid, failed:<why>, skipped:<why>. */
+  /** started, drafted, nothing, empty, invalid, failed:<why>, skipped:<why>. ("ran" in a ledger is from an older version.) */
   outcome: string;
   queued?: number;
   /** Why it failed, in words, when it did. */
@@ -408,6 +483,8 @@ export function outcomeReason(outcome: string): string | null {
       return "The claude command was not found on this machine.";
     case "failed:no_model":
       return "No Ollama model is named. Name one you have pulled in Settings.";
+    case "failed:incomplete":
+      return "The dream ended without proposing every page of the session.";
     default:
       return isDreamFailure(outcome) ? "The dream failed and did not say why." : null;
   }
@@ -460,19 +537,35 @@ export async function dreamClaimed(
   const skip = await filterSession(host, sessionId, now);
   if (skip !== null) return { session: sessionId, outcome: `skipped:${skip}` };
 
-  const env = { ...(deps.env ?? process.env), [DREAMING_ENV]: "1" };
   if (settings.provider === "claude-cli") {
+    const env = claudeDreamEnv(deps.env ?? process.env);
     const claude = deps.claudePath === undefined ? findClaude(env) : deps.claudePath;
     if (!claude) return { session: sessionId, outcome: "failed:no_claude", reason: outcomeReason("failed:no_claude")! };
     const runId = randomUUID();
     recordDreamRun(host.store, runId, now);
+    const pendingBefore = host.store.listProposals("pending").length;
     const result = await (deps.runClaude ?? runClaude)(claude, claudeDreamArgs(sessionId, runId), {
       cwd: folder,
       env,
       timeoutMs: CLAUDE_DREAM_TIMEOUT_MS,
     });
-    if (result.code === 0) return { session: sessionId, outcome: "ran" };
-    return { session: sessionId, outcome: result.timedOut ? "failed:timeout" : `failed:exit_${result.code}`, reason: claudeFailureReason(result) };
+    // The claude CLI does not say how many it queued: the review queue does.
+    const queued = Math.max(0, host.store.listProposals("pending").length - pendingBefore);
+    if (result.code !== 0) {
+      return {
+        session: sessionId,
+        outcome: result.timedOut ? "failed:timeout" : `failed:exit_${result.code}`,
+        queued,
+        reason: claudeFailureReason(result),
+      };
+    }
+    // Exit 0 says only that claude stopped, not that it drafted. A session
+    // stops waiting for extraction once its last page is proposed, with
+    // something queued or with no candidates (memory.propose_draft), so one
+    // still waiting was not extracted, whatever claude says it did.
+    const waiting = (await coreTools.shared.readyForExtraction(host.ports)).includes(sessionId);
+    if (waiting) return { session: sessionId, outcome: "failed:incomplete", queued, reason: claudeIncompleteReason(result) };
+    return { session: sessionId, outcome: queued > 0 ? "drafted" : "nothing", queued };
   }
 
   if (!settings.ollamaModel) return { session: sessionId, outcome: "failed:no_model", reason: outcomeReason("failed:no_model")! };
@@ -484,8 +577,14 @@ export async function dreamClaimed(
     ...(deps.fetch ? { fetch: deps.fetch } : {}),
     ...(deps.ollamaTimeoutMs ? { timeoutMs: deps.ollamaTimeoutMs } : {}),
   });
-  const outcome = result.outcome === "failed" ? "failed:provider" : result.outcome;
-  const reason = result.reason ? trimReason(result.reason) : outcomeReason(outcome);
+  let outcome: string = result.outcome === "failed" ? "failed:provider" : result.outcome;
+  let reason = result.reason ? trimReason(result.reason) : outcomeReason(outcome);
+  // As for claude: a session still waiting was not extracted to the end (a
+  // last page whose every candidate was refused, or the page cap reached).
+  if (isSettledOutcome(outcome) && (await coreTools.shared.readyForExtraction(host.ports)).includes(sessionId)) {
+    outcome = "failed:incomplete";
+    reason = `The dream ended after ${result.pages} ${result.pages === 1 ? "page" : "pages"} without proposing every page of the session.`;
+  }
   return { session: sessionId, outcome, queued: result.queued, ...(reason ? { reason } : {}) };
 }
 
@@ -555,7 +654,10 @@ export async function runAutoDream(host: MiniHost, request: AutoDreamRequest, de
 
   const ledger = readDreamLedger(host.store);
   // Newest first: the session that ended last is the one most worth having.
-  const waiting = (await coreTools.shared.readyForExtraction(host.ports)).filter((id) => !ledger[id]).reverse();
+  // A session in the ledger was claimed before, unless older versions marked it "ran", which settles nothing.
+  const waiting = (await coreTools.shared.readyForExtraction(host.ports))
+    .filter((id) => !ledger[id] || ledger[id].outcome === UNVERIFIED_OUTCOME)
+    .reverse();
   const pointers = await coreTools.shared.transcriptPointers(host.ports);
   const outcomes: DreamOutcome[] = [];
   let dreamed = 0;

@@ -151,6 +151,27 @@ export interface DraftContextOptions {
   scopeRef?: string | null;
   /** The owner line as the host holds it, for the core job. Null when none is set. */
   ownerLine?: string | null;
+  /**
+   * For a page of a finished session (extract only): the turns travel once,
+   * as material.turns, and the rules once, as rules; the shelf list and the
+   * tag list are in the prompt only, compacted as asked so the page fits.
+   */
+  sessionPage?: SessionPageShape;
+}
+
+/** How compact a session page's shelf and tag lists are. Null keeps all of it. */
+export interface SessionPageShape {
+  /** The most characters of each shelf description; 0 leaves descriptions out. */
+  descriptionMax: number | null;
+  /** The most tags listed, the most used first; 0 lists none. */
+  tagsMax: number | null;
+}
+
+/** A shelf description cut to at most `max` characters. */
+function shortDescription(description: string, max: number | null): string {
+  if (max === null || description.length <= max) return description;
+  if (max <= 3) return "";
+  return `${description.slice(0, max - 3).trimEnd()}...`;
 }
 
 export async function buildDraftContext(
@@ -164,7 +185,7 @@ export async function buildDraftContext(
       if (!target.material) {
         throw new DomainError("invalid_input", "An extract job drafts from material: pass the turns or the file, or name a finished session.");
       }
-      return extractContext(db, { ...target, material: target.material }, options.now);
+      return extractContext(db, { ...target, material: target.material }, options.now, options.sessionPage);
     case "reconcile":
       return reconcileContext(db, target, options);
     case "consolidate":
@@ -200,7 +221,12 @@ export async function shelfList(db: Db): Promise<Array<{ path: string; name: str
   );
 }
 
-async function extractContext(db: Db, target: ExtractWithMaterial, now: Date): Promise<DraftContext> {
+async function extractContext(
+  db: Db,
+  target: ExtractWithMaterial,
+  now: Date,
+  page?: SessionPageShape,
+): Promise<DraftContext> {
   const sessionDate = target.sessionDate ?? dayKey(now);
   const [shelves, vocabulary] = await Promise.all([shelfList(db), tagVocabulary(db)]);
   const tags = vocabulary.map((tag) => ({ slug: tag.slug, count: tag.count }));
@@ -209,6 +235,35 @@ async function extractContext(db: Db, target: ExtractWithMaterial, now: Date): P
     target.material.kind === "file"
       ? target.material.text.length
       : target.material.turns.reduce((sum, turn) => sum + turn.text.length, 0);
+
+  if (page && target.material.kind === "turns") {
+    // A finished session's page: nothing travels twice, so it fits under the
+    // MCP output cap of the assistant reading it.
+    const shownShelves = shelves.map((shelf) => ({ ...shelf, description: shortDescription(shelf.description, page.descriptionMax) }));
+    const shownTags = page.tagsMax === null ? tags : tags.slice(0, page.tagsMax);
+    return {
+      job: "extract",
+      ...extractPrompt({
+        sessionDate,
+        shelves: shownShelves,
+        tags: shownTags,
+        rulesInline: false,
+        tagsLeftOut: tags.length - shownTags.length,
+      }),
+      rules: [...EXTRACT_RULES, ...DISCIPLINE_RULES],
+      schema: jsonSchemaFor("extract"),
+      material: { sessionDate, turns: target.material.turns },
+      counts: {
+        turns: target.material.turns.length,
+        characters,
+        shelves: shelves.length,
+        tags: tags.length,
+        tagsListed: shownTags.length,
+      },
+      sourceTrust: materialTrust(target.material),
+      target: pinned,
+    };
+  }
 
   return {
     job: "extract",

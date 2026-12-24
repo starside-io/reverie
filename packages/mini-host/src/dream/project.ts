@@ -19,6 +19,7 @@ import {
   dreamRunIds,
   errorReason,
   isDreamFailure,
+  isSettledOutcome,
   outcomeReason,
   ownerTurnText,
   readDreamLedger,
@@ -48,8 +49,9 @@ import { readDreamSettings, type DreamSettings } from "./settings.js";
  * the dream prompt, is left out.
  *
  * Sessions already in the dream ledger (run.ts, `dream.attempted`) with an
- * outcome that settled them are left out; one that failed, or that auto dream
- * skipped for want of a project or a folder, is read again. Oldest first.
+ * outcome that settled them (run.ts, SETTLED_OUTCOMES) are left out; one
+ * that failed, that auto dream skipped for want of a project or a folder, or
+ * that an older version marked "ran", is read again. Oldest first.
  *
  * One run at a time, across every project. The run's progress is the host.db
  * value `dream.project`: which project, how many sessions, how many done,
@@ -80,14 +82,6 @@ const HEAD_BYTES = 256 * 1024;
 
 /** A session id as Claude Code names its transcript file. */
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
-
-/**
- * Ledger outcomes that settle a session: it was drafted from, or the filter
- * found nothing worth keeping. Anything else (failed, a bad answer, a skip
- * for want of a project or a folder, a claim that never finished) is tried
- * again by the next project dream.
- */
-const SETTLED = new Set(["ran", "drafted", "nothing", "skipped:short", "skipped:no_signal", "skipped:dream_run"]);
 
 export interface ProjectSession {
   sessionId: string;
@@ -179,7 +173,7 @@ export async function transcriptHead(path: string): Promise<{ cwd: string | null
 /** True when the ledger says this session needs no other dream. */
 export function settledInLedger(ledger: DreamLedger, sessionId: string): boolean {
   const entry = ledger[sessionId];
-  return entry !== undefined && SETTLED.has(entry.outcome);
+  return entry !== undefined && isSettledOutcome(entry.outcome);
 }
 
 /**
@@ -454,7 +448,7 @@ export function claimForProject(store: HostStore, sessionId: string, now: Date =
   store.updateValues([DREAM_LEDGER_KEY], (current) => {
     const ledger = (current[DREAM_LEDGER_KEY] ?? {}) as DreamLedger;
     const entry = ledger[sessionId];
-    if (entry && SETTLED.has(entry.outcome)) return {};
+    if (entry && isSettledOutcome(entry.outcome)) return {};
     if (entry?.outcome === "started" && now.getTime() - Date.parse(entry.at) < CLAUDE_DREAM_TIMEOUT_MS + 5 * 60_000) return {};
     claimed = true;
     return { [DREAM_LEDGER_KEY]: { ...ledger, [sessionId]: { at: now.toISOString(), outcome: "started" } } };

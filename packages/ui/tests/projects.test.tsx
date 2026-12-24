@@ -278,6 +278,18 @@ describe("dreaming a project", () => {
     await screen.findByText("Read 12 sessions: 4 drafts in Review.", {}, { timeout: 4000 });
   }, 15_000);
 
+  it("shows a project dream already going under the header when the screen opens mid-run", async () => {
+    fakeHost({
+      runs: [
+        { run: { project: "elmwood-garden", pid: 51, provider: "claude-cli", total: 12, done: 4, queued: 0, startedAt: "2026-12-24T09:00:00.000Z", finishedAt: null, error: null }, active: true },
+      ],
+    });
+    render(<Projects />);
+    await screen.findByText("Elmwood Garden: Dreaming 5 of 12.");
+    expect(screen.getByText("Dreaming 5 of 12.")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Dream Elmwood Garden" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it("keeps the finished run's outcome on the card, with why sessions failed, until it is dismissed", async () => {
     const reason = "The claude command is not signed in, so the Claude CLI provider cannot run. Run claude auth login in a terminal, then try again.";
     const finished = {
@@ -417,6 +429,34 @@ describe("Dream all", () => {
     expect(screen.getAllByRole("button", { name: "Dismiss" })).toHaveLength(1);
     expect((screen.getByRole("button", { name: "Dream Maple Street" }) as HTMLButtonElement).disabled).toBe(false);
   }, 15_000);
+
+  it("shows a run already going when the screen opens mid-run, without a click", async () => {
+    fakeHost({ projects: [GARDEN, MAPLE], runs: [{ run: allRun({ done: 42, total: 199 }), active: true }] });
+    render(<Projects />);
+    await screen.findByText("Dreaming Maple Street, 43 of 199 sessions across 38 projects.");
+    expect(screen.getByText("The Dream buttons on the cards wait until it ends: one dream runs at a time.")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Dream all" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("shows a run started elsewhere once the window comes back into view", async () => {
+    fakeHost({ projects: [GARDEN, MAPLE], runs: [{ run: null, active: false }, { run: allRun({ done: 42, total: 199 }), active: true }] });
+    render(<Projects />);
+    await screen.findByRole("button", { name: "Dream all" });
+    await waitFor(() => expect((screen.getByRole("button", { name: "Dream all" }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.focus(window);
+    await screen.findByText("Dreaming Maple Street, 43 of 199 sessions across 38 projects.");
+  });
+
+  it("shows the run going when Dream all is clicked while one already runs", async () => {
+    fakeHost({
+      projects: [GARDEN, MAPLE],
+      runs: [{ run: null, active: false }],
+      allPreview: { run: allRun({ done: 42, total: 199 }), active: true },
+    });
+    render(<Projects />);
+    fireEvent.click(await screen.findByRole("button", { name: "Dream all" }));
+    await screen.findByText("Dreaming Maple Street, 43 of 199 sessions across 38 projects.");
+  });
 
   it("keeps a stopped run's outcome under the header, with why, until it is dismissed", async () => {
     fakeHost({

@@ -42,10 +42,20 @@ import { Button } from "@/ui/button";
  * sessions, its progress and its outcome are plain text under the header,
  * the card of the project it is reading says so, and the cards' own Dream
  * buttons wait until it ends.
+ *
+ * A run already going when the screen opens, or started elsewhere while it
+ * is open, shows the same way: the state is asked for on open, when the
+ * window comes back into view, and now and then while nothing runs.
  */
 
 /** How often a running project dream is asked how far it got. */
 const DREAM_POLL_MS = 2000;
+
+/**
+ * How often the screen asks whether a dream started while nothing ran: one
+ * started from a terminal, another window or a hook shows without a reload.
+ */
+const DREAM_IDLE_POLL_MS = 10_000;
 
 /** Where the start time of the last finished run the owner dismissed is kept. */
 export const DISMISSED_RUN_KEY = "reverie.dream.dismissed";
@@ -104,19 +114,37 @@ export function Projects() {
       .catch(() => undefined);
   }, []);
 
-  useEffect(() => refreshDream(), [refreshDream]);
+  // Asked when the screen opens, and again whenever the window comes back
+  // into view, so a run already going shows at once.
+  useEffect(() => {
+    refreshDream();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") refreshDream();
+    };
+    window.addEventListener("focus", refreshDream);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("focus", refreshDream);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [refreshDream]);
 
-  // Poll while a run is going; once it stops, the waiting count may have moved.
+  // Poll often while a run is going, and now and then while none is, so one
+  // started elsewhere shows too; once it stops, the waiting count may have moved.
   const wasActive = useRef(false);
   const reloadWaiting = waiting.reload;
   useEffect(() => {
     const active = dreamState?.active ?? false;
     if (wasActive.current && !active) reloadWaiting();
     wasActive.current = active;
-    if (!active) return;
-    const timer = setInterval(refreshDream, DREAM_POLL_MS);
+    const timer = setInterval(refreshDream, active ? DREAM_POLL_MS : DREAM_IDLE_POLL_MS);
     return () => clearInterval(timer);
   }, [dreamState?.active, refreshDream, reloadWaiting]);
+
+  /** A preview that finds a run already going says so on the screen too, not only in its dialog. */
+  function adoptRunning(preview: { run?: ProjectDreamRun | null; active?: boolean }) {
+    if (preview.active && preview.run) setDreamState({ run: preview.run, active: true });
+  }
 
   if (projects.error) return <Failure error={projects.error} />;
   if (!projects.data) return <Loading lines={6} />;
@@ -168,6 +196,7 @@ export function Projects() {
     setToDream({ project, preview: null, error: null });
     try {
       const preview = await projectsHost.dreamPreview(project.slug);
+      adoptRunning(preview);
       setToDream({ project, preview, error: null });
     } catch (caught) {
       setToDream({ project, preview: null, error: caught instanceof Error ? caught.message : String(caught) });
@@ -183,6 +212,8 @@ export function Projects() {
       setToDream(null);
     } catch (caught) {
       setToDream({ ...toDream, error: caught instanceof Error ? caught.message : String(caught) });
+      // Refused because a run holds the slot: show that run.
+      refreshDream();
     } finally {
       setStarting(false);
     }
@@ -191,7 +222,9 @@ export function Projects() {
   async function askDreamAll() {
     setToDreamAll({ preview: null, error: null });
     try {
-      setToDreamAll({ preview: await projectsHost.dreamAllPreview(), error: null });
+      const preview = await projectsHost.dreamAllPreview();
+      adoptRunning(preview);
+      setToDreamAll({ preview, error: null });
     } catch (caught) {
       setToDreamAll({ preview: null, error: caught instanceof Error ? caught.message : String(caught) });
     }
@@ -206,6 +239,7 @@ export function Projects() {
       setToDreamAll(null);
     } catch (caught) {
       setToDreamAll({ ...toDreamAll, error: caught instanceof Error ? caught.message : String(caught) });
+      refreshDream();
     } finally {
       setStarting(false);
     }
@@ -232,6 +266,13 @@ export function Projects() {
           ) : undefined
         }
       />
+
+      {projectRun && running === projectRun.project ? (
+        <div className="space-y-1 text-sm" role="status">
+          <p className="text-foreground">{`${nameOf(projectRun.project)}: ${runText(projectRun, true)}`}</p>
+          <p className="text-muted-foreground">The other Dream buttons wait until it ends: one dream runs at a time.</p>
+        </div>
+      ) : null}
 
       {allRun && (allActive || allRun.startedAt !== dismissed) ? (
         <div className="space-y-1 text-sm" role="status">

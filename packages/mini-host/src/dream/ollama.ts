@@ -1,4 +1,4 @@
-import type { SessionInfo } from "@reverie/core";
+import { domain, type SessionInfo } from "@reverie/core";
 
 import type { MiniHost } from "../host.js";
 import { loopbackUrl } from "../models/endpoint.js";
@@ -120,11 +120,50 @@ export function parseDraftAnswer(text: string): { draft: Record<string, unknown>
 }
 
 interface PageContext {
-  system: string;
+  system?: string;
   prompt: string;
-  schema: Record<string, unknown>;
+  rules?: string[];
+  /** An object, or one line of JSON text when the page needed the room. Only on a session's first page. */
+  schema?: Record<string, unknown> | string;
+  material?: { turns?: Array<{ role: "user" | "assistant" | "note"; text: string; at?: string }> };
   target: unknown;
   continuation: unknown;
+}
+
+/** What a session's first page says around its turns, kept for the pages after it, which leave it out. */
+export interface PageFrame {
+  system: string;
+  prompt: string;
+  rules: string[];
+  schema: Record<string, unknown>;
+}
+
+/** The frame of a first page: its system line, prompt, rules and schema. Null for a page without them. */
+export function pageFrame(context: PageContext): PageFrame | null {
+  if (typeof context.system !== "string" || context.schema === undefined) return null;
+  const schema = typeof context.schema === "string" ? (JSON.parse(context.schema) as Record<string, unknown>) : context.schema;
+  return { system: context.system, prompt: context.prompt, rules: context.rules ?? [], schema };
+}
+
+/**
+ * The page as one text for the model. A finished session's page carries its
+ * rules and turns beside the prompt, once each, and a later page leaves the
+ * first page's prompt and rules out, so it fits an assistant's tool output
+ * cap; here they are put back into the text, from `frame`, as the prompt of
+ * any other extract carries them.
+ */
+export function pageText(context: PageContext, frame: PageFrame): string {
+  const turns = context.material?.turns;
+  if (!Array.isArray(turns) || context.prompt.includes("\nMaterial:\n")) return context.prompt;
+  return [
+    frame.prompt,
+    "",
+    "Rules:",
+    ...frame.rules.map((line) => `- ${line}`),
+    "",
+    "Material:",
+    domain.drafting.renderMaterial({ kind: "turns", turns }),
+  ].join("\n");
 }
 
 interface ProposeAnswer {
@@ -164,16 +203,19 @@ export async function dreamWithOllama(host: MiniHost, options: OllamaDreamOption
   let target: unknown = { job: "extract", session: options.sessionId };
   let queued = 0;
   let pages = 0;
+  let frame: PageFrame | null = null;
 
   try {
     while (pages < OLLAMA_DREAM_MAX_PAGES) {
       const context = (await host.api.invoke("memory.draft_context", target, invoke)) as PageContext;
       pages += 1;
+      frame = pageFrame(context) ?? frame;
+      if (!frame) throw new Error("The first page of the session did not carry its schema and rules.");
       const answer = await ollamaChat(
         chat,
-        `${context.system}\n\n${qualityBarText()}`,
-        `${context.prompt}\n\nAnswer with one JSON object and nothing else. It must fit this schema:\n${JSON.stringify(context.schema)}`,
-        context.schema,
+        `${frame.system}\n\n${qualityBarText()}`,
+        `${pageText(context, frame)}\n\nAnswer with one JSON object and nothing else. It must fit this schema:\n${JSON.stringify(frame.schema)}`,
+        frame.schema,
       );
       const parsed = parseDraftAnswer(answer);
       if ("problem" in parsed) return { outcome: parsed.problem, queued, pages, reason: null };

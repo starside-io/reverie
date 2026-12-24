@@ -15,12 +15,15 @@ import {
   CLAUDE_SIGNED_OUT,
   claudeDreamArgs,
   claudeDreamPrompt,
+  claudeIncompleteReason,
+  CLAUDE_NO_READABLE_ANSWER,
   dreamRunIds,
   recordDreamRun,
   isDreaming,
   parseDraftAnswer,
   readDreamLedger,
   readDreamSettingsFile,
+  recordDream,
   runAutoDream,
   transcriptFolder,
   type ClaudeRunner,
@@ -29,6 +32,12 @@ import {
 import type { MiniHost } from "../src/host.js";
 import { createApp } from "../src/server.js";
 import { throwawayDir, throwawayHost } from "./harness.js";
+
+/** What claude does through the MCP tools once the last page is proposed: the session stops waiting. */
+async function extracted(host: MiniHost, args: string[]): Promise<void> {
+  const session = args[1]!.match(/session, ([\w-]+),/)![1]!;
+  await coreTools.shared.clearReadyForExtraction(host.ports, session);
+}
 
 /**
  * Auto dream: the settings routes, the cheap filter, the loop guard flag,
@@ -240,11 +249,12 @@ describe("the claude CLI provider", () => {
     const runs: Array<{ claude: string; args: string[]; cwd: string }> = [];
     const runClaude: ClaudeRunner = async (claude, args, options) => {
       runs.push({ claude, args, cwd: options.cwd });
+      await extracted(host, args);
       return { code: 0 };
     };
 
     const first = await runAutoDream(host, { mode: "session", sessionId, folder: project }, { claudePath: "/stub/claude", runClaude });
-    expect(first).toEqual([{ session: sessionId, outcome: "ran" }]);
+    expect(first).toEqual([{ session: sessionId, outcome: "nothing", queued: 0 }]);
     // No transcript kept, under a session id recorded first.
     const runId = runs[0]!.args[runs[0]!.args.indexOf("--session-id") + 1]!;
     expect(runs).toEqual([{ claude: "/stub/claude", args: claudeDreamArgs(sessionId, runId), cwd: project }]);
@@ -257,11 +267,12 @@ describe("the claude CLI provider", () => {
     expect(prompt).toContain("Do not run the consolidation pass");
     expect(allowed).toBe("--allowedTools");
     expect(tools).toContain("memory_propose_draft");
-    expect(readDreamLedger(host.store)[sessionId]?.outcome).toBe("ran");
+    expect(readDreamLedger(host.store)[sessionId]?.outcome).toBe("nothing");
 
-    // Claimed once: a second run, from another hook, does nothing.
+    // Extracted and claimed once: a second run, from another hook, does nothing.
     const second = await runAutoDream(host, { mode: "session", sessionId, folder: project }, { claudePath: "/stub/claude", runClaude });
-    expect(second).toEqual([{ session: sessionId, outcome: "skipped:claimed" }]);
+    expect(second).toEqual([{ session: sessionId, outcome: "skipped:not_ready" }]);
+    expect(claimDream(host.store, sessionId)).toBe(false);
     expect(runs).toHaveLength(1);
   });
 
@@ -295,11 +306,14 @@ describe("the claude CLI provider", () => {
     turnOn(host, {});
     expect(await transcriptFolder(join(dir, "transcripts", `${sessionId}.jsonl`))).toBe(project);
     const cwds: string[] = [];
-    const runClaude: ClaudeRunner = async (_claude, _args, options) => {
+    const runClaude: ClaudeRunner = async (_claude, args, options) => {
       cwds.push(options.cwd);
+      await extracted(host, args);
       return { code: 0 };
     };
-    expect(await runAutoDream(host, { mode: "pending" }, { claudePath: "/stub/claude", runClaude })).toEqual([{ session: sessionId, outcome: "ran" }]);
+    expect(await runAutoDream(host, { mode: "pending" }, { claudePath: "/stub/claude", runClaude })).toEqual([
+      { session: sessionId, outcome: "nothing", queued: 0 },
+    ]);
     expect(cwds).toEqual([project]);
     // Already claimed: the next start leaves it alone.
     expect(await runAutoDream(host, { mode: "pending" }, { claudePath: "/stub/claude", runClaude })).toEqual([]);
@@ -350,6 +364,9 @@ describe("the Ollama provider, against a fake local server", () => {
     const messages = request["messages"] as Array<{ role: string; content: string }>;
     expect(messages[0]!.content).toContain("Zero drafts is a valid and common result.");
     expect(messages[1]!.content).toContain(OWNER_RULE);
+    // A session page carries its rules and turns beside the prompt; the model gets them in its text.
+    expect(messages[1]!.content).toContain("- Every candidate carries a quote copied exactly from the material");
+    expect(messages[1]!.content).toMatch(/Material:\n\[1 user, 2026-11-21\] /);
   });
 
   it("queues nothing for an empty answer, and the session keeps waiting", async () => {
@@ -413,13 +430,14 @@ describe("auto dream and a dream run's own sessions", () => {
     const runs: string[][] = [];
     const runClaude: ClaudeRunner = async (_claude, args) => {
       runs.push(args);
+      await extracted(host, args);
       return { code: 0 };
     };
     const outcomes = await runAutoDream(host, { mode: "pending" }, { claudePath: "/stub/claude", runClaude });
     expect(outcomes).toEqual([
       { session: byId, outcome: "skipped:dream_run" },
       { session: byPrompt, outcome: "skipped:dream_run" },
-      { session: sessionId, outcome: "ran" },
+      { session: sessionId, outcome: "nothing", queued: 0 },
     ]);
     expect(runs).toHaveLength(1);
     expect(runs[0]![1]).toContain(sessionId);
@@ -436,7 +454,7 @@ describe("auto dream failures", () => {
     turnOn(host, { provider: "claude-cli" });
     const runClaude: ClaudeRunner = async () => ({ code: 1, output: "Failed to authenticate: this login reached its time limit." });
     expect(await runAutoDream(host, { mode: "session", sessionId, folder: project }, { claudePath: "/stub/claude", runClaude })).toEqual([
-      { session: sessionId, outcome: "failed:exit_1", reason: CLAUDE_SIGNED_OUT },
+      { session: sessionId, outcome: "failed:exit_1", queued: 0, reason: CLAUDE_SIGNED_OUT },
     ]);
     const entry = readDreamLedger(host.store)[sessionId]!;
     expect(entry).toMatchObject({ outcome: "failed:exit_1", reason: CLAUDE_SIGNED_OUT, via: "auto" });
@@ -446,5 +464,94 @@ describe("auto dream failures", () => {
       auto: true,
       lastAutoFailure: { session: sessionId, at: entry.at, outcome: "failed:exit_1", reason: CLAUDE_SIGNED_OUT },
     });
+  });
+});
+
+describe("auto dream decides from what the run left, not from claude's exit code", () => {
+  const TOO_LARGE =
+    "I queued 0 drafts. The page from memory_draft_context was too large (162,954 characters) and was saved to a file instead of being returned. Reading that file needs the Read tool, which you ruled out.";
+
+  it("records failed:incomplete, with claude's own words, when claude exits 0 and the session still waits", async () => {
+    const { host, project, sessionId } = await world();
+    turnOn(host, { provider: "claude-cli" });
+    const runClaude: ClaudeRunner = async () => ({ code: 0, stdout: TOO_LARGE, output: `${TOO_LARGE}\nsome stderr line` });
+    const [outcome] = await runAutoDream(host, { mode: "session", sessionId, folder: project }, { claudePath: "/stub/claude", runClaude });
+    expect(outcome).toMatchObject({ session: sessionId, outcome: "failed:incomplete", queued: 0 });
+    // The reason is the model's own final answer, trimmed.
+    expect(outcome!.reason).toMatch(/^I queued 0 drafts\. The page from memory_draft_context was too large \(162,954 characters\)/);
+    expect(readDreamLedger(host.store)[sessionId]).toMatchObject({ outcome: "failed:incomplete", via: "auto" });
+    // Still waiting, for a project dream to try again; auto dream claimed it once and leaves it.
+    expect(await coreTools.shared.readyForExtraction(host.ports)).toContain(sessionId);
+    expect(await runAutoDream(host, { mode: "session", sessionId, folder: project }, { claudePath: "/stub/claude", runClaude })).toEqual([
+      { session: sessionId, outcome: "skipped:claimed" },
+    ]);
+  });
+
+  it("records drafted with the count when the run queued proposals and the session stopped waiting", async () => {
+    const { host, project, sessionId } = await world();
+    turnOn(host, { provider: "claude-cli" });
+    const runClaude: ClaudeRunner = async (_claude, args) => {
+      host.store.propose({ tool: "memory.remember", payload: { invented: true }, summary: "Invented draft" });
+      await extracted(host, args);
+      return { code: 0, output: "Queued 1 draft." };
+    };
+    expect(await runAutoDream(host, { mode: "session", sessionId, folder: project }, { claudePath: "/stub/claude", runClaude })).toEqual([
+      { session: sessionId, outcome: "drafted", queued: 1 },
+    ]);
+  });
+
+  it("claims again a session an older version recorded as ran, on the idle fallback too", async () => {
+    const { host, sessionId } = await world();
+    turnOn(host, {});
+    recordDream(host.store, sessionId, "ran", new Date(), { via: "auto" });
+    const runs: string[][] = [];
+    const runClaude: ClaudeRunner = async (_claude, args) => {
+      runs.push(args);
+      await extracted(host, args);
+      return { code: 0 };
+    };
+    expect(await runAutoDream(host, { mode: "pending" }, { claudePath: "/stub/claude", runClaude })).toEqual([
+      { session: sessionId, outcome: "nothing", queued: 0 },
+    ]);
+    expect(runs).toHaveLength(1);
+    // Settled now: not claimed a third time.
+    expect(claimDream(host.store, sessionId)).toBe(false);
+  });
+
+  it("gives claude room for a page from an MCP tool, unless the env already sets it", async () => {
+    const envs: NodeJS.ProcessEnv[] = [];
+    const runClaude: ClaudeRunner = async (_claude, args, options) => {
+      envs.push(options.env);
+      return { code: 0 };
+    };
+    const one = await world();
+    turnOn(one.host, { provider: "claude-cli" });
+    await runAutoDream(one.host, { mode: "session", sessionId: one.sessionId, folder: one.project }, { claudePath: "/stub/claude", runClaude, env: {} });
+    const two = await world();
+    turnOn(two.host, { provider: "claude-cli" });
+    await runAutoDream(
+      two.host,
+      { mode: "session", sessionId: two.sessionId, folder: two.project },
+      { claudePath: "/stub/claude", runClaude, env: { MAX_MCP_OUTPUT_TOKENS: "90000" } },
+    );
+    expect(envs.map((env) => env["MAX_MCP_OUTPUT_TOKENS"])).toEqual(["40000", "90000"]);
+    expect(envs.every((env) => env[DREAMING_ENV] === "1")).toBe(true);
+  });
+
+  it("keeps the model's final answer as the reason, and never an answer that is not words", () => {
+    const said = "I stopped: the page was saved to a file I cannot read.";
+    expect(claudeIncompleteReason({ code: 0, stdout: `\u001b[1m${said}\u001b[0m\n`, output: `${said}\nwarning on stderr` })).toBe(said);
+    expect(claudeIncompleteReason({ code: 0, stdout: "x".repeat(900) + " end of a very long answer with words" })).toHaveLength(300);
+    expect(claudeIncompleteReason({ code: 0 })).toBe(CLAUDE_NO_READABLE_ANSWER);
+    expect(claudeIncompleteReason({ code: 0, stdout: "\u0000\u0001\u0002\u00ff\u00fe\ufffd\ufffd\ufffd" })).toBe(CLAUDE_NO_READABLE_ANSWER);
+    expect(claudeIncompleteReason({ code: 0, stdout: "@@##$$%%^^&&**((!!))~~``||{{}}[[]]" })).toBe(CLAUDE_NO_READABLE_ANSWER);
+    expect(claudeIncompleteReason({ code: 0, stdout: "Failed to authenticate: please run /login" })).toBe(CLAUDE_SIGNED_OUT);
+  });
+
+  it("tells claude that pages are small, to use no other tool, and to stop in one line on a page too large", () => {
+    const prompt = claudeDreamPrompt("4b2e7c1d-9a8f-4e6d-b5c4-3a2b1c0d9e8f");
+    expect(prompt).toContain("Pages are small on purpose.");
+    expect(prompt).toContain("Never try any other tool");
+    expect(prompt).toContain("If a page is reported as too large, or as saved to a file, stop at once and say so in one line.");
   });
 });

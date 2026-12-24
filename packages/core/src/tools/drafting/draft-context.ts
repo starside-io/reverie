@@ -9,10 +9,15 @@
 // caller reads this, drafts, and hands its answer to memory.propose_draft with
 // the target given back here.
 
-import { buildDraftContext, draftTargetSchema, type DraftContext, type DraftTarget } from "../../domain/drafting/context.js";
+import {
+  buildDraftContext,
+  draftTargetSchema,
+  type DraftContext,
+  type DraftTarget,
+  type SessionPageShape,
+} from "../../domain/drafting/context.js";
 import { defineTool, ToolError } from "../registry.js";
 import {
-  EXTRACT_PAGE_MAX_CHARS,
   incognitoCapture,
   pageNotice,
   readSessionPage,
@@ -21,6 +26,7 @@ import {
   type ReadySession,
   type TranscriptStatus,
 } from "../shared/extraction.js";
+import { materialTrust } from "../../domain/drafting/gates.js";
 import { checkSessionDate } from "../shared/drafting-propose.js";
 import { readOwnerLine } from "../shared/host-values.js";
 import { resolveProject } from "../shared/project.js";
@@ -41,8 +47,17 @@ export interface ReadySessionsResult {
   next: string;
 }
 
-/** extract for one finished session: one page of its notes and transcript turns. */
-export interface SessionContextResult extends DraftContextResult {
+/**
+ * extract for one finished session: one page of its notes and transcript
+ * turns. The first page (cursor 0) carries the system line, the schema (as an
+ * object, or as one line of JSON text when the page needs the room), the
+ * rules, and the shelf and tag lists in its prompt. A later page leaves
+ * those out: its prompt says it follows the first page's.
+ */
+export interface SessionContextResult extends Omit<DraftContextResult, "system" | "rules" | "schema"> {
+  system?: string;
+  rules?: string[];
+  schema?: Record<string, unknown> | string;
   session: {
     id: string;
     notes: number;
@@ -121,6 +136,34 @@ export const tool = defineTool({
   },
 });
 
+/** How a first page's fixed parts are compacted: the shelf and tag lists, and the schema as one line of JSON text. */
+export interface FirstPageShape extends SessionPageShape {
+  schemaCompact: boolean;
+}
+
+/**
+ * How a session's first page is compacted, in turn, until the whole page
+ * fits its budget. The turns are never touched here: where a page ends is
+ * fixed by readSessionPage, so propose_draft reads the same page.
+ */
+export const SESSION_PAGE_SHAPES: readonly FirstPageShape[] = [
+  { descriptionMax: null, tagsMax: null, schemaCompact: false },
+  { descriptionMax: 200, tagsMax: 200, schemaCompact: false },
+  { descriptionMax: 200, tagsMax: 200, schemaCompact: true },
+  { descriptionMax: 120, tagsMax: 100, schemaCompact: true },
+  { descriptionMax: 60, tagsMax: 50, schemaCompact: true },
+  { descriptionMax: 0, tagsMax: 20, schemaCompact: true },
+  { descriptionMax: 0, tagsMax: 0, schemaCompact: true },
+];
+
+/** The characters a result takes as the MCP server prints it: indented JSON. */
+export function printedSize(result: unknown): number {
+  return JSON.stringify(result, null, 2).length;
+}
+
+const PROPOSE_NEXT =
+  "Answer with JSON that fits schema, then call memory.propose_draft with target exactly as given here and your answer as draft. A turn with role note is a session note the assistant kept, not the owner's words. Nothing is written until the owner confirms it in review.";
+
 async function sessionContext(
   ctx: Parameters<typeof tool.handler>[0],
   session: string,
@@ -131,18 +174,11 @@ async function sessionContext(
   if (ctx.incognito) throw incognitoCapture();
   await requireReady(ctx, session);
   const page = await readSessionPage(ctx, session, cursor, sessionDate);
-  const context = await buildDraftContext(
-    ctx.db,
-    ctx.config,
-    { job: "extract", material: page.material, sessionDate: page.sessionDate },
-    { now: ctx.now },
-  );
   const notice = pageNotice(page);
-  return {
-    ...context,
-    counts: { ...context.counts, notes: page.notes, transcriptTurns: page.turns, pageMaxCharacters: EXTRACT_PAGE_MAX_CHARS },
+  const common = {
+    counts: {} as Record<string, number>,
     // The target names the session and the page, never the material: propose_draft reads the same page again.
-    target: { job: "extract", session, cursor: page.cursor, sessionDate: page.sessionDate },
+    target: { job: "extract", session, cursor: page.cursor, sessionDate: page.sessionDate } as DraftTarget,
     session: {
       id: session,
       notes: page.notes,
@@ -152,7 +188,40 @@ async function sessionContext(
       transcriptReason: page.transcriptReason,
       notice,
     },
-    continuation: page.next === null ? null : { job: "extract", session, cursor: page.next, sessionDate: page.sessionDate },
-    next: `${notice} Answer with JSON that fits schema, then call memory.propose_draft with target exactly as given here and your answer as draft. A [note] line is a session note the assistant kept, not the owner's words. Nothing is written until the owner confirms it in review.`,
+    continuation: (page.next === null ? null : { job: "extract", session, cursor: page.next, sessionDate: page.sessionDate }) as DraftTarget | null,
   };
+  const pageCounts = { notes: page.notes, transcriptTurns: page.turns, pageMaxCharacters: page.budget };
+
+  if (page.cursor > 0) {
+    // A later page: what page 1 said around its turns holds here too, so it is not sent again.
+    const turns = page.material.kind === "turns" ? page.material.turns : [];
+    return {
+      job: "extract",
+      prompt: `Session date: ${page.sessionDate}. This page follows the schema, the rules, the shelves and the tags of this session's first page (cursor 0): draft from these turns the same way. To read them again, call memory.draft_context with this session and cursor 0. Material: the turns of material.turns, in order.`,
+      material: { sessionDate: page.sessionDate, turns },
+      ...common,
+      counts: { turns: turns.length, characters: page.characters, ...pageCounts },
+      sourceTrust: materialTrust(page.material),
+      next: `${notice} ${PROPOSE_NEXT}`,
+    };
+  }
+
+  let result: SessionContextResult | null = null;
+  for (const shape of SESSION_PAGE_SHAPES) {
+    const context = await buildDraftContext(
+      ctx.db,
+      ctx.config,
+      { job: "extract", material: page.material, sessionDate: page.sessionDate },
+      { now: ctx.now, sessionPage: shape },
+    );
+    result = {
+      ...context,
+      ...(shape.schemaCompact ? { schema: JSON.stringify(context.schema) } : {}),
+      ...common,
+      counts: { ...context.counts, ...pageCounts },
+      next: `${notice} ${PROPOSE_NEXT}${page.next === null ? "" : " The pages after this one leave out the schema, the rules, the shelves and the tags: they follow this page's."}`,
+    };
+    if (printedSize(result) <= page.budget) break;
+  }
+  return result as SessionContextResult;
 }

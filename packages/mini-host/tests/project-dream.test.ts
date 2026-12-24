@@ -102,13 +102,31 @@ async function world(): Promise<World> {
   return { host, dir, folder, projectsDir };
 }
 
-function stubClaude(): { runClaude: ClaudeRunner; runs: Array<{ args: string[]; cwd: string; env: NodeJS.ProcessEnv }> } {
+/** The session a dream prompt names. */
+function promptSession(args: string[]): string {
+  return args[1]!.match(/session, ([\w-]+),/)![1]!;
+}
+
+/**
+ * A claude that extracts as the real one does through the MCP tools: it
+ * queues what `drafts` says for the session (none by default), then proposes
+ * the last page, which takes the session off the waiting list.
+ */
+function stubClaude(
+  host: MiniHost,
+  drafts: Record<string, number> = {},
+): { runClaude: ClaudeRunner; runs: Array<{ args: string[]; cwd: string; env: NodeJS.ProcessEnv }> } {
   const runs: Array<{ args: string[]; cwd: string; env: NodeJS.ProcessEnv }> = [];
   return {
     runs,
     runClaude: async (_claude, args, options) => {
       runs.push({ args, cwd: options.cwd, env: options.env });
-      return { code: 0 };
+      const session = promptSession(args);
+      for (let n = 0; n < (drafts[session] ?? 0); n += 1) {
+        host.store.propose({ tool: "memory.remember", payload: { invented: true }, summary: `Invented draft ${n}` });
+      }
+      await coreTools.shared.clearReadyForExtraction(host.ports, session);
+      return { code: 0, output: `Queued ${drafts[session] ?? 0} drafts.` };
     },
   };
 }
@@ -129,11 +147,32 @@ describe("finding a project's past sessions", () => {
   });
 });
 
+describe("what counts as a session", () => {
+  it("is a top-level <id>.jsonl only, never what Claude Code keeps beside it, such as a run's oversized tool results", async () => {
+    const { host, folder, projectsDir } = await world();
+    const projectFolder = join(projectsDir, encodeClaudeFolder(folder));
+    // What a headless run leaves even with --no-session-persistence: <uuid>/tool-results/<file>.
+    const results = join(projectFolder, "d9000000-0000-4000-8000-000000000001", "tool-results");
+    mkdirSync(results, { recursive: true });
+    writeFileSync(join(results, "mcp-plugin_reverie_reverie-memory_draft_context-1.txt"), "{}\n");
+    // A transcript-looking file inside it, and a folder named like a transcript, are not sessions either.
+    transcript(join(projectFolder, "d9000000-0000-4000-8000-000000000001"), folder, "d9000000-0000-4000-8000-000000000002", "2026-02-11");
+    mkdirSync(join(projectFolder, "d9000000-0000-4000-8000-000000000003.jsonl"), { recursive: true });
+    writeFileSync(join(projectFolder, "notes.txt"), "not a transcript\n");
+    const sessions = await findProjectSessions("elmwood-garden", host.store.listLocalPaths(), projectsDir);
+    expect(sessions.map((session) => session.sessionId)).toEqual([
+      "a1000000-0000-4000-8000-000000000001",
+      "a1000000-0000-4000-8000-000000000002",
+      "a1000000-0000-4000-8000-000000000003",
+    ]);
+  });
+});
+
 describe("the project dream, with the claude CLI stubbed", () => {
   it("walks the project's sessions oldest first, one at a time, with auto dream off, and records each", async () => {
     const { host, projectsDir, folder } = await world();
     expect(host.store.readSetting("dream.auto")).toBeUndefined();
-    const { runClaude, runs } = stubClaude();
+    const { runClaude, runs } = stubClaude(host, { "a1000000-0000-4000-8000-000000000002": 2 });
     const lines: string[] = [];
 
     const result = await runProjectDream(host, "elmwood-garden", {
@@ -145,8 +184,9 @@ describe("the project dream, with the claude CLI stubbed", () => {
       onSession: (outcome, index, total) => lines.push(`${index + 1}/${total} ${outcome.outcome}`),
     });
 
-    expect(result).toMatchObject({ ran: true, total: 3 });
-    expect(lines).toEqual(["1/3 ran", "2/3 ran", "3/3 skipped:short"]);
+    expect(result).toMatchObject({ ran: true, total: 3, queued: 2 });
+    // Settled by what the run left, not by claude's exit code: proposed empty, then drafted.
+    expect(lines).toEqual(["1/3 nothing", "2/3 drafted", "3/3 skipped:short"]);
     // The filter ran first: the short session never reached claude.
     expect(runs.map((run) => run.args[1]!.match(/session, ([\w-]+),/)?.[1])).toEqual([
       "a1000000-0000-4000-8000-000000000001",
@@ -157,7 +197,8 @@ describe("the project dream, with the claude CLI stubbed", () => {
     expect(runs.every((run) => run.env["REVERIE_DREAMING"] === "1")).toBe(true);
 
     const ledger = readDreamLedger(host.store);
-    expect(ledger["a1000000-0000-4000-8000-000000000001"]?.outcome).toBe("ran");
+    expect(ledger["a1000000-0000-4000-8000-000000000001"]?.outcome).toBe("nothing");
+    expect(ledger["a1000000-0000-4000-8000-000000000002"]?.outcome).toBe("drafted");
     expect(ledger["a1000000-0000-4000-8000-000000000003"]?.outcome).toBe("skipped:short");
     expect(ledger["b2000000-0000-4000-8000-000000000001"]).toBeUndefined();
 
@@ -174,11 +215,59 @@ describe("the project dream, with the claude CLI stubbed", () => {
     expect(runs).toHaveLength(2);
   });
 
+  it("records failed:incomplete, with claude's own words, when claude exits 0 and the session was not extracted, and reads it again next time", async () => {
+    const { host, projectsDir } = await world();
+    const said =
+      "I queued 0 drafts. The page from memory_draft_context was too large (162,954 characters) and was saved to a file instead of being returned.";
+    const runs: string[][] = [];
+    const unread: ClaudeRunner = async (_claude, args) => {
+      runs.push(args);
+      return { code: 0, output: said };
+    };
+    const result = await runProjectDream(host, "elmwood-garden", { projectsDir, claudePath: "/stub/claude", runClaude: unread, alive: () => true });
+    expect(result).toMatchObject({ ran: true, total: 3, queued: 0, failed: 2 });
+    if (!result.ran) throw new Error("did not run");
+    expect(result.outcomes.map((outcome) => outcome.outcome)).toEqual(["failed:incomplete", "failed:incomplete", "skipped:short"]);
+    expect(result.lastFailure).toBe(said);
+    expect(readDreamLedger(host.store)["a1000000-0000-4000-8000-000000000001"]).toMatchObject({ outcome: "failed:incomplete", via: "project" });
+    // The run put the waiting list back as it was.
+    expect(await coreTools.shared.readyForExtraction(host.ports)).toEqual([]);
+
+    // Not settled: the next dream reads both again.
+    expect((await pendingProjectSessions(host, "elmwood-garden", projectsDir)).map((session) => session.sessionId)).toEqual([
+      "a1000000-0000-4000-8000-000000000001",
+      "a1000000-0000-4000-8000-000000000002",
+    ]);
+  });
+
+  it("reads again every session an older version recorded as ran, whether or not it was extracted", async () => {
+    const { host, projectsDir } = await world();
+    recordDream(host.store, "a1000000-0000-4000-8000-000000000001", "ran", new Date(), { via: "project" });
+    recordDream(host.store, "a1000000-0000-4000-8000-000000000002", "ran", new Date(), { via: "auto" });
+    expect((await pendingProjectSessions(host, "elmwood-garden", projectsDir)).map((session) => session.sessionId)).toEqual([
+      "a1000000-0000-4000-8000-000000000001",
+      "a1000000-0000-4000-8000-000000000002",
+      "a1000000-0000-4000-8000-000000000003",
+    ]);
+    const { runClaude, runs } = stubClaude(host);
+    expect(await runProjectDream(host, "elmwood-garden", { projectsDir, claudePath: "/stub/claude", runClaude })).toMatchObject({ ran: true, total: 3 });
+    expect(runs).toHaveLength(2);
+    expect(readDreamLedger(host.store)["a1000000-0000-4000-8000-000000000002"]?.outcome).toBe("nothing");
+  });
+
+  it("gives claude room for a page from an MCP tool", async () => {
+    const { host, projectsDir } = await world();
+    const { runClaude, runs } = stubClaude(host);
+    await runProjectDream(host, "elmwood-garden", { projectsDir, claudePath: "/stub/claude", runClaude, env: {} });
+    expect(runs.length).toBeGreaterThan(0);
+    expect(runs.every((run) => run.env["MAX_MCP_OUTPUT_TOKENS"] === "40000")).toBe(true);
+  });
+
   it("reads a session again when its last dream failed, and leaves one that settled", async () => {
     const { host, projectsDir } = await world();
     recordDream(host.store, "a1000000-0000-4000-8000-000000000001", "failed:exit_1");
     recordDream(host.store, "a1000000-0000-4000-8000-000000000002", "drafted");
-    const { runClaude, runs } = stubClaude();
+    const { runClaude, runs } = stubClaude(host);
     const result = await runProjectDream(host, "elmwood-garden", { projectsDir, claudePath: "/stub/claude", runClaude });
     expect(result).toMatchObject({ ran: true, total: 2 });
     expect(runs).toHaveLength(1);
@@ -197,7 +286,7 @@ describe("the project dream, with the claude CLI stubbed", () => {
       finishedAt: null,
       error: null,
     });
-    const { runClaude, runs } = stubClaude();
+    const { runClaude, runs } = stubClaude(host);
     expect(await runProjectDream(host, "elmwood-garden", { projectsDir, claudePath: "/stub/claude", runClaude, alive: () => true })).toEqual({
       ran: false,
       reason: "A dream is already running for maple-street. One runs at a time.",
@@ -399,7 +488,7 @@ describe("a project dream that fails says why", () => {
     expect(readDreamLedger(host.store)["a1000000-0000-4000-8000-000000000001"]).toMatchObject({ outcome: "failed:exit_1", reason: CLAUDE_SIGNED_OUT });
 
     // Once signed in, the same session is picked up again.
-    const ok: ClaudeRunner = async () => ({ code: 0 });
+    const ok = stubClaude(host).runClaude;
     expect(await runProjectDream(host, "elmwood-garden", { projectsDir, claudePath: "/stub/claude", runClaude: ok, claudeSignedIn: signedIn })).toMatchObject({
       ran: true,
       total: 3,
@@ -594,7 +683,7 @@ describe("Dream all", () => {
 
   it("walks project by project, the oldest pending session's project first, each project's sessions oldest first, and records the run", async () => {
     const { host, dir, projectsDir } = await world();
-    const { runClaude, runs } = stubClaude();
+    const { runClaude, runs } = stubClaude(host);
     const lines: string[] = [];
     const seen: unknown[] = [];
     const result = await runAllDream(host, {
@@ -610,10 +699,10 @@ describe("Dream all", () => {
       },
     });
     expect(lines).toEqual([
-      `1/5 maple-street ${MAPLE} ran`,
-      `2/5 seed-cli ${SEED} ran`,
-      `3/5 elmwood-garden ${ELM[0]} ran`,
-      `4/5 elmwood-garden ${ELM[1]} ran`,
+      `1/5 maple-street ${MAPLE} nothing`,
+      `2/5 seed-cli ${SEED} nothing`,
+      `3/5 elmwood-garden ${ELM[0]} nothing`,
+      `4/5 elmwood-garden ${ELM[1]} nothing`,
       `5/5 elmwood-garden ${ELM[2]} skipped:short`,
     ]);
     expect(runs).toHaveLength(4);
@@ -636,7 +725,7 @@ describe("Dream all", () => {
       pid: 5252,
     });
     expect(state.run?.finishedAt).not.toBeNull();
-    expect(readDreamLedger(host.store)[SEED]).toMatchObject({ outcome: "ran", via: "project" });
+    expect(readDreamLedger(host.store)[SEED]).toMatchObject({ outcome: "nothing", via: "project" });
 
     // Run again: only what is new or failed since is read.
     transcript(projectsDir, join(dir, "code", "maple-street"), "c3000000-0000-4000-8000-000000000002", "2026-12-01");
@@ -699,7 +788,7 @@ describe("Dream all", () => {
       finishedAt: null,
       error: null,
     });
-    const { runClaude, runs } = stubClaude();
+    const { runClaude, runs } = stubClaude(host);
     expect(await runAllDream(host, { projectsDir, claudePath: "/stub/claude", claudeSignedIn: signedIn, runClaude, alive: () => true })).toEqual({
       ran: false,
       reason: "A dream is already running for seed-cli. One runs at a time.",

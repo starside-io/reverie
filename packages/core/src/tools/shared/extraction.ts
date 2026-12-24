@@ -2,7 +2,7 @@ import type { Material, TurnRole } from "../../domain/drafting/gates.js";
 import { liveSessionNotes } from "../../domain/session-notes.js";
 import { dayKey } from "../../schemas/common.js";
 import { ToolError, type ToolContext } from "../registry.js";
-import { readyForExtraction, transcriptPointers } from "./host-values.js";
+import { readyForExtraction, transcriptPointers, valuesOf } from "./host-values.js";
 
 /**
  * The extraction read path: what a finished session left behind, handed to
@@ -19,19 +19,104 @@ import { readyForExtraction, transcriptPointers } from "./host-values.js";
  * audit line, not in an event, not in host.db. Only ids, counts and the fact
  * that a pointer exists travel.
  *
- * A long transcript comes in pages, each within EXTRACT_PAGE_MAX_CHARS, so
- * one call never floods the drafter's context. The page is named by the turn
- * it starts at (`cursor`); propose_draft reads the same page again to check
- * every quote against exactly what the drafter was handed.
+ * A long transcript comes in pages, so one call never floods the drafter's
+ * context. The budget is the whole page as the MCP server prints it
+ * (indented JSON). Claude Code writes a tool result past a size well under
+ * its token cap to a file instead of handing it over, and a headless dream
+ * cannot read that file, so a page is small on purpose. The first page of a
+ * session (cursor 0) carries the schema, the rules, the shelf list and the
+ * tag list; the pages after it carry a line saying they follow the first
+ * page's, then the target, the notice and the turns. The turns get the
+ * budget less a fixed reserve for the parts around them, one for the first
+ * page and a smaller one for the rest, so where a page ends depends only on
+ * the session, the cursor and the budget; memory.draft_context fits the
+ * parts around them into the reserve.
+ *
+ * The page is named by the turn it starts at (`cursor`); propose_draft reads
+ * the same page again to check every quote against exactly what the drafter
+ * was handed.
  */
 
-/** The most transcript characters one page hands over, notes aside. Starting value. */
-export const EXTRACT_PAGE_MAX_CHARS = 60_000;
+/**
+ * The most characters one extract page takes, whole, as indented JSON.
+ * Starting value. The host value `extract.pageMaxChars` changes it, within
+ * EXTRACT_PAGE_MIN_CHARS and EXTRACT_PAGE_LIMIT_CHARS.
+ */
+export const EXTRACT_PAGE_MAX_CHARS = 24_000;
+/** The range the host value may set the page budget to. */
+export const EXTRACT_PAGE_MIN_CHARS = 12_000;
+export const EXTRACT_PAGE_LIMIT_CHARS = 400_000;
+/** The host value that changes the page budget. */
+export const EXTRACT_PAGE_MAX_CHARS_KEY = "extract.pageMaxChars";
+/**
+ * What the first page keeps for the parts around its turns (schema, rules,
+ * shelves, tags, target, notices), leaving its turns at least
+ * EXTRACT_FIRST_PAGE_MIN_ROOM. Starting value.
+ */
+export const EXTRACT_FIRST_PAGE_FIXED_CHARS = 14_000;
+export const EXTRACT_FIRST_PAGE_MIN_ROOM = 2_000;
+/**
+ * What a later page keeps for the parts around its turns (target, notice,
+ * the line pointing back at the first page), at most a quarter of the
+ * budget. Starting value.
+ */
+export const EXTRACT_PAGE_FIXED_CHARS = 3_500;
+
+/** The room a page has for its notes and turns, as indented JSON. */
+export function pageRoom(budget: number, cursor: number): number {
+  const reserve =
+    cursor === 0
+      ? Math.min(EXTRACT_FIRST_PAGE_FIXED_CHARS, budget - EXTRACT_FIRST_PAGE_MIN_ROOM)
+      : Math.min(EXTRACT_PAGE_FIXED_CHARS, Math.floor(budget / 4));
+  return budget - reserve;
+}
+
 /** The most transcript turns one page hands over. Starting value. */
 export const EXTRACT_PAGE_MAX_TURNS = 400;
-/** The most session notes handed over, and their characters together. They ride on the first page. Starting values. */
+/**
+ * The most session notes handed over, and the most characters they take
+ * together, at most a third of the page's room for turns. They ride on the
+ * first page. Starting values.
+ */
 export const EXTRACT_NOTES_MAX = 100;
 export const EXTRACT_NOTES_MAX_CHARS = 40_000;
+
+/** What one turn costs on top of its own JSON, indented inside the page. */
+const TURN_INDENT_CHARS = 40;
+
+/** The page budget: the host value when it holds a whole number in range, else the starting value. */
+export async function readExtractPageBudget(ports: ToolContext["ports"]): Promise<number> {
+  const values = valuesOf(ports);
+  const value = values ? await values.get(EXTRACT_PAGE_MAX_CHARS_KEY) : undefined;
+  if (typeof value !== "number" || !Number.isInteger(value)) return EXTRACT_PAGE_MAX_CHARS;
+  return Math.min(EXTRACT_PAGE_LIMIT_CHARS, Math.max(EXTRACT_PAGE_MIN_CHARS, value));
+}
+
+/** The characters one turn takes in the page's material, indented. */
+export function turnSize(turn: { role: string; text: string; at?: string }): number {
+  return JSON.stringify(turn, null, 2).length + TURN_INDENT_CHARS;
+}
+
+/**
+ * A turn too long for the room left, cut to fit, with a marker saying how
+ * much was left out. Never ends on half a surrogate pair.
+ */
+export function cutTurn<T extends { role: string; text: string; at?: string }>(turn: T, room: number): T {
+  const marker = (rest: number) => ` [cut: ${rest} more characters of this turn are left out]`;
+  const fixed = turnSize({ ...turn, text: "" }) + marker(turn.text.length).length;
+  const fits = (n: number) => JSON.stringify(turn.text.slice(0, n)).length - 2 <= room - fixed;
+  let low = 0;
+  let high = turn.text.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (fits(mid)) low = mid;
+    else high = mid - 1;
+  }
+  let keep = low;
+  const last = turn.text.charCodeAt(keep - 1);
+  if (keep > 0 && last >= 0xd800 && last <= 0xdbff) keep -= 1;
+  return { ...turn, text: `${turn.text.slice(0, keep)}${marker(turn.text.length - keep)}` };
+}
 
 /** The connector this path reads, as module.json names it. */
 export const TRANSCRIPTS_CONNECTOR = "transcripts";
@@ -65,6 +150,10 @@ export interface SessionPage {
   cursor: number;
   next: number | null;
   sessionDate: string;
+  /** The page budget it was read under, whole page, in characters. */
+  budget: number;
+  /** True when a turn on it was too long for the page and was cut, with a marker. */
+  cut: boolean;
 }
 
 /** Every finished session waiting for extraction, oldest first, with what each holds. */
@@ -122,8 +211,10 @@ function turnOf(payload: unknown): PulledTurn | null {
 
 /**
  * One page of a finished session's material: on the first page its live
- * notes, then as many transcript turns as fit. Without a connector, or with
- * no pointer, the notes alone, and `transcript` says why.
+ * notes, then as many transcript turns as fit the page's room. Without a
+ * connector, or with no pointer, the notes alone, and `transcript` says why.
+ * The first transcript turn of a page is always taken, cut to the room left
+ * when it alone is longer, so every page moves the cursor on.
  */
 export async function readSessionPage(
   ctx: ToolContext,
@@ -131,23 +222,30 @@ export async function readSessionPage(
   cursor: number,
   sessionDate: string | undefined,
 ): Promise<SessionPage> {
+  const budget = await readExtractPageBudget(ctx.ports);
+  const room = pageRoom(budget, cursor);
   const turns: Array<{ role: TurnRole; text: string; at?: string }> = [];
   const days: string[] = [];
+  let used = 0;
 
   let notes = 0;
   let notesLeftOut = 0;
   let noteChars = 0;
   if (cursor === 0) {
+    const noteRoom = Math.min(EXTRACT_NOTES_MAX_CHARS, Math.floor(room / 3));
     const live = await liveSessionNotes(ctx.db, session, ctx.now);
     for (const note of live) {
-      if (notes >= EXTRACT_NOTES_MAX || noteChars + note.body.length > EXTRACT_NOTES_MAX_CHARS) {
+      const turn = { role: "note" as const, text: note.body, at: note.createdAt.toISOString() };
+      const size = turnSize(turn);
+      if (notes >= EXTRACT_NOTES_MAX || used + size > noteRoom) {
         notesLeftOut += 1;
         continue;
       }
-      turns.push({ role: "note", text: note.body, at: note.createdAt.toISOString() });
+      turns.push(turn);
       days.push(dayKey(note.createdAt));
       notes += 1;
       noteChars += note.body.length;
+      used += size;
     }
   }
 
@@ -156,25 +254,45 @@ export async function readSessionPage(
   let next: number | null = null;
   let turnCount = 0;
   let turnChars = 0;
+  let cut = false;
   const connectors = ctx.ports.connectors;
   if (connectors) {
     try {
       // The cursor names the session, never a path: the host's connector
-      // looks up the one pointer stored for it.
+      // looks up the one pointer stored for it. It counts raw characters,
+      // and a turn takes more here, so the page is trimmed again below.
       const pulled = await connectors.pull(
         TRANSCRIPTS_CONNECTOR,
-        JSON.stringify({ session, offset: cursor, maxTurns: EXTRACT_PAGE_MAX_TURNS, maxChars: EXTRACT_PAGE_MAX_CHARS }),
+        JSON.stringify({ session, offset: cursor, maxTurns: EXTRACT_PAGE_MAX_TURNS, maxChars: room - used }),
       );
-      for (const item of pulled.items.slice(0, EXTRACT_PAGE_MAX_TURNS)) {
-        const turn = turnOf(item.payload);
-        if (!turn) continue;
+      const items = pulled.items.slice(0, EXTRACT_PAGE_MAX_TURNS);
+      let consumed = 0;
+      let stopped = false;
+      for (const item of items) {
+        let turn = turnOf(item.payload);
+        if (!turn) {
+          consumed += 1;
+          continue;
+        }
+        let size = turnSize(turn);
+        if (used + size > room) {
+          if (turnCount > 0) {
+            stopped = true;
+            break;
+          }
+          turn = cutTurn(turn, room - used);
+          size = turnSize(turn);
+          cut = true;
+        }
         turns.push(turn);
         turnCount += 1;
         turnChars += turn.text.length;
+        used += size;
+        consumed += 1;
         if (turn.at && !Number.isNaN(Date.parse(turn.at))) days.push(dayKey(new Date(turn.at)));
       }
       transcript = "read";
-      next = pulled.cursor ? cursor + pulled.items.length : null;
+      next = stopped ? cursor + consumed : pulled.cursor ? cursor + pulled.items.length : null;
     } catch (error) {
       const code = refusalCode(error);
       transcript = code === "no_pointer" ? "no_pointer" : "unavailable";
@@ -194,6 +312,8 @@ export async function readSessionPage(
     cursor,
     next,
     sessionDate: sessionDate ?? ([...days].sort()[0] ?? dayKey(ctx.now)),
+    budget,
+    cut,
   };
 }
 
@@ -215,6 +335,7 @@ export function pageNotice(page: SessionPage): string {
       parts.push(`no transcript: it could not be read (${page.transcriptReason}), so these are the notes alone`);
       break;
   }
+  if (page.cut) parts.push("a turn too long for one page was cut, and says so where it ends");
   if (page.next !== null) parts.push(`more turns follow: pass the continuation target to read them`);
   return `${parts.join("; ")}.`;
 }

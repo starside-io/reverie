@@ -47,6 +47,8 @@ function candidate(quote: string, occurredOn: string, overrides: Record<string, 
 interface SessionContext {
   target: Record<string, unknown>;
   prompt: string;
+  rules: string[];
+  material: { turns: Array<{ role: string; text: string; at?: string }> };
 }
 
 let host: TestHost;
@@ -68,9 +70,11 @@ describe("dates of drafts from a past session", () => {
     const context = await host.invoke<SessionContext>("memory.draft_context", { job: "extract", session: SESSION });
     expect(context.target).toMatchObject({ sessionDate: "2026-03-02" });
     expect(context.prompt).toContain("Session date: 2026-03-02");
-    expect(context.prompt).toContain("[1 user, 2026-03-02] We settled on weekly seed orders");
-    expect(context.prompt).toContain("[2 assistant] Noted");
-    expect(context.prompt).toContain("never a later day");
+    // A session page carries its turns once, as data, each with its time when the transcript gave one.
+    expect(context.material.turns[0]).toMatchObject({ role: "user", text: expect.stringContaining("We settled on weekly seed orders") });
+    expect(context.material.turns[0]?.at?.slice(0, 10)).toBe("2026-03-02");
+    expect(context.material.turns[1]).toMatchObject({ role: "assistant", text: expect.stringContaining("Noted") });
+    expect(context.rules.join(" ")).toContain("never a later day");
   });
 
   it("dates a draft from the day its quote was said, not from today, and keeps an earlier day the drafter resolved", async () => {

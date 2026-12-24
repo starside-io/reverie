@@ -67,8 +67,15 @@ export interface ExtractPromptContext {
   sessionDate: string;
   shelves: ReadonlyArray<{ path: string; name: string; description: string }>;
   tags: ReadonlyArray<{ slug: string; count: number }>;
-  /** The material rendered as text, turns labelled by role. */
-  materialText: string;
+  /**
+   * The material rendered as text, turns labelled by role. Left out for a
+   * finished session's page, whose turns travel once, as material.turns.
+   */
+  materialText?: string;
+  /** False when the rules travel beside the prompt, as the context's rules list, and not in it again. */
+  rulesInline?: boolean;
+  /** Tags in use left off the list to keep a page short. */
+  tagsLeftOut?: number;
 }
 
 function bullets(lines: readonly string[]): string[] {
@@ -86,17 +93,19 @@ export function extractPrompt(context: ExtractPromptContext): { system: string; 
       `Session date: ${context.sessionDate}`,
       "",
       "Shelves (path, name, what goes there):",
-      ...context.shelves.map((shelf) => `  ${shelf.path}  ${shelf.name}: ${shelf.description}`),
+      ...context.shelves.map((shelf) => `  ${shelf.path}  ${shelf.name}${shelf.description ? `: ${shelf.description}` : ""}`),
       "",
-      context.tags.length > 0 ? "Tags in use, with counts:" : "No tags are in use yet.",
+      context.tags.length > 0 || (context.tagsLeftOut ?? 0) > 0 ? "Tags in use, with counts:" : "No tags are in use yet.",
       ...context.tags.map((tag) => `  #${tag.slug} (${tag.count})`),
+      ...((context.tagsLeftOut ?? 0) > 0 ? [`  (${context.tagsLeftOut} more, used less often, left off to keep this page short)`] : []),
       "",
-      "Rules:",
-      ...bullets(EXTRACT_RULES),
-      ...bullets(DISCIPLINE_RULES),
+      ...(context.rulesInline === false
+        ? ["Rules: every line of rules, beside this prompt."]
+        : ["Rules:", ...bullets(EXTRACT_RULES), ...bullets(DISCIPLINE_RULES)]),
       "",
-      "Material:",
-      context.materialText,
+      ...(context.materialText === undefined
+        ? ["Material: the turns of material.turns, in order, each with its role and, when known, its time. A turn with role note is a session note the assistant kept."]
+        : ["Material:", context.materialText]),
       "",
       "Answer with JSON that fits the schema: the candidates, and any question you could not settle.",
     ].join("\n"),

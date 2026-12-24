@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import { tools as coreTools } from "@reverie/core";
-import { encodeClaudeFolder, readDreamLedger, readProjectDream, startMiniHost, type ClaudeRunner } from "@reverie/mini-host";
+import { encodeClaudeFolder, openHostDb, readDreamLedger, readProjectDream, startMiniHost, type ClaudeRunner } from "@reverie/mini-host";
 
 /**
  * `reverie dream --project <slug>`: the run the Projects screen starts. The
@@ -44,6 +44,23 @@ function transcript(projectsDir: string, cwd: string, sessionId: string, day: st
   writeFileSync(join(folder, `${sessionId}.jsonl`), `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`);
 }
 
+/**
+ * What a claude run does in host.db once it proposes a session's last page
+ * through the MCP tools: the session stops waiting for extraction.
+ */
+function proposeLastPage(env: NodeJS.ProcessEnv, args: string[]): void {
+  const session = args[1]!.match(/session, ([\w-]+),/)![1]!;
+  const host = openHostDb(env["REVERIE_HOST_DB_PATH"]);
+  try {
+    const key = coreTools.shared.READY_FOR_EXTRACTION_KEY;
+    const row = host.db.prepare(`SELECT "value" FROM "value" WHERE "key" = ?`).get(key) as { value: string } | undefined;
+    const ready = row ? (JSON.parse(row.value) as string[]) : [];
+    host.db.prepare(`UPDATE "value" SET "value" = ? WHERE "key" = ?`).run(JSON.stringify(ready.filter((id) => id !== session)), key);
+  } finally {
+    host.close();
+  }
+}
+
 function throwaway() {
   const dir = mkdtempSync(join(tmpdir(), "reverie-project-dream-"));
   const project = join(dir, "code", "lighthouse-app");
@@ -59,6 +76,7 @@ function throwaway() {
   const runs: Array<{ args: string[]; cwd: string }> = [];
   const runClaude: ClaudeRunner = async (_claude, args, options) => {
     runs.push({ args, cwd: options.cwd });
+    proposeLastPage(env, args);
     return { code: 0 };
   };
   const io: Io = {
@@ -87,8 +105,8 @@ describe("reverie dream --project", () => {
 
     expect(await run(["dream", "--project", "lighthouse-app"], world.io)).toBe(0);
     expect(world.output.out.split("\n").filter(Boolean)).toEqual([
-      "1/3  e5000000-0000-4000-8000-000000000001  ran",
-      "2/3  e5000000-0000-4000-8000-000000000002  ran",
+      "1/3  e5000000-0000-4000-8000-000000000001  nothing",
+      "2/3  e5000000-0000-4000-8000-000000000002  nothing",
       "3/3  e5000000-0000-4000-8000-000000000003  skipped:short",
       "Read 3 sessions of lighthouse-app: 0 drafts wait in review.",
     ]);
@@ -157,9 +175,9 @@ describe("reverie dream --all", () => {
     };
     expect(await run(["dream", "--all"], world.io)).toBe(0);
     expect(world.output.out.split("\n").filter(Boolean)).toEqual([
-      "1/3  harbour-notes  f6000000-0000-4000-8000-000000000001  ran",
-      "2/3  lighthouse-app  e5000000-0000-4000-8000-000000000001  ran",
-      "3/3  lighthouse-app  e5000000-0000-4000-8000-000000000002  ran",
+      "1/3  harbour-notes  f6000000-0000-4000-8000-000000000001  nothing",
+      "2/3  lighthouse-app  e5000000-0000-4000-8000-000000000001  nothing",
+      "3/3  lighthouse-app  e5000000-0000-4000-8000-000000000002  nothing",
       "Read 3 sessions across 2 projects: 0 drafts wait in review.",
     ]);
     expect(asked).toEqual(["/stub/claude"]);
