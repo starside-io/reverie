@@ -8,11 +8,13 @@ import {
   type TargetOf,
 } from "../../domain/drafting/context.js";
 import {
+  draftedOccurredOn,
   findQuote,
   isExternal,
   materialText,
   namedInMaterial,
   normaliseWhitespace,
+  saidOn,
   shortDigest,
   sourceFor,
   type DraftedSource,
@@ -118,6 +120,32 @@ export interface PreparedCandidate {
   notes: PendingNote[];
 }
 
+/**
+ * How far ahead of UTC a caller's own calendar may be: the furthest time
+ * zone is UTC+14, so a session date written in local time is never more
+ * than this ahead of the UTC day.
+ */
+const AHEAD_OF_UTC_MS = 14 * 60 * 60_000;
+
+/**
+ * The date a drafting target carries (sessionDate, the day the material is
+ * from) is a real day and never in the future, read generously for the
+ * caller's time zone. Refused before anything is read or queued.
+ */
+export function checkSessionDate(ctx: ToolContext, target: { sessionDate?: string | undefined }): void {
+  const date = target.sessionDate;
+  if (date === undefined) return;
+  const parsed = new Date(`${date}T00:00:00.000Z`);
+  if (Number.isNaN(parsed.getTime()) || dayKey(parsed) !== date) {
+    throw new ToolError("invalid_input", `sessionDate ${date} is not a day of the calendar.`, { sessionDate: date });
+  }
+  if (date > dayKey(new Date(ctx.now.getTime() + AHEAD_OF_UTC_MS))) {
+    throw new ToolError("invalid_input", `sessionDate ${date} is in the future. It is the day the material is from.`, {
+      sessionDate: date,
+    });
+  }
+}
+
 export interface CandidateContext {
   material: Material;
   sessionDate: string;
@@ -161,6 +189,9 @@ export async function prepareCandidate(
       "The quote does not appear in the material it was drafted from. A quote is copied exactly, at most 500 characters.",
     );
   }
+  // Dated from the session, not from the day the draft runs: never later
+  // than the day the quoted words were said.
+  candidate = { ...candidate, occurredOn: draftedOccurredOn(candidate.occurredOn, saidOn(context.material, match)) };
   const source = sourceFor(context.material, match, { sessionDate: context.sessionDate, sessionId: context.sessionId });
   const sourceTrust = match.trust;
   const external = isExternal(sourceTrust);

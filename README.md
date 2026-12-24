@@ -46,7 +46,7 @@ holds the people; Reverie holds what you keep of them and of everything else.
 | **A library, not a pile** | Sections hold shelves, shelves hold memories. Each memory has one home. |
 | **Call numbers** | `LIF/GTH/2026-12-24/001` is section, shelf, the day it happened and its order that day. Text order is time order, and a prefix is a query: `LIF/GTH/2026-12` is every gathering that December. |
 | **Tags** | `#work`, `#vacation`, `#hosting`. One shelf, many tags, with merge and rename across the vocabulary. |
-| **Projects** | Set up from a repository link, each with its own shelf and tag. A session in a project's folder recalls that project's memories. Folder paths never leave your machine. |
+| **Projects** | Set up from a repository link, each with its own shelf and tag. A session in a project's folder recalls that project's memories. Folder paths never leave your machine. The Projects screen deletes projects, one or several at once (memories stay), and dreams a project's past Claude Code sessions on request. |
 | **Recall and browse** | Recall ranks by relevance, shows the numbers behind each result, and says so when it holds nothing. Browse walks a shelf, a date range or a tag in order. |
 | **Nothing overwritten** | A changed fact supersedes the old one, which stays on the shelf, dated. Every edit is a version. |
 | **Review** | What you say is stored at once. What a model concludes waits in Review, grouped by session, each draft with its source and a quote. |
@@ -77,8 +77,12 @@ holds the people; Reverie holds what you keep of them and of everything else.
 > Settings. Auto dream drafts memories after a session in a registered project
 > ends, and the session's transcript is read by the provider you pick there:
 > the claude command, which sends it to Anthropic as any Claude Code session
-> does, or an Ollama server on this machine. Its drafts wait in review like any
-> other. Secrets such as keys, tokens and passwords are refused at write.
+> does, or an Ollama server on this machine. The cloud button on a project in
+> the Projects screen does the same, by hand, for that project's past
+> sessions, after a confirm that names the provider and how many sessions it
+> reads. Drafts are dated from the session, not from the day they are
+> drafted, and wait in review like any other. Secrets such as keys, tokens
+> and passwords are refused at write.
 
 ## Use it from an AI assistant
 

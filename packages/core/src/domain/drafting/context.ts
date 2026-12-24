@@ -12,7 +12,7 @@ import { normaliseTag, tagVocabulary } from "../catalogue/tags.js";
 import type { Db } from "../db.js";
 import { DomainError } from "../errors.js";
 import { bodySimilarity, findNeighbours, NEIGHBOUR_LIMIT } from "../reconcile.js";
-import { materialSchema, materialTrust, type Material } from "./gates.js";
+import { materialSchema, materialTrust, turnDay, type Material } from "./gates.js";
 import {
   CONSOLIDATE_RULES,
   consolidatePrompt,
@@ -177,7 +177,12 @@ export async function buildDraftContext(
 /** The material as the prompt shows it: each turn labelled by who said it. */
 export function renderMaterial(material: Material): string {
   if (material.kind === "file") return `[file ${material.name}, ${material.trust}]\n${material.text}`;
-  return material.turns.map((turn, index) => `[${index + 1} ${turn.role}] ${turn.text}`).join("\n");
+  return material.turns
+    .map((turn, index) => {
+      const day = turnDay(turn.at);
+      return `[${index + 1} ${turn.role}${day ? `, ${day}` : ""}] ${turn.text}`;
+    })
+    .join("\n");
 }
 
 /** Every shelf with its path and description, in library order. */

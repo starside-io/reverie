@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AutoDreamCard, DREAM_WARNING } from "@/app/components/dream";
@@ -35,8 +35,33 @@ const GARDEN = {
   localPaths: ["/Users/jane/code/elmwood-garden"],
 };
 
-function fakeHost(options: { projects?: unknown[]; current?: string | null; auto?: boolean; ready?: number } = {}) {
+const MAPLE = {
+  slug: "maple-street",
+  name: "Maple Street",
+  repoUrl: null,
+  shelf: "WRK/MAP",
+  tag: "maple-street",
+  description: null,
+  archived: false,
+  memoryCount: 3,
+  localPaths: ["/Users/jane/code/maple-street", "/Users/jane/code/maple-worktree"],
+};
+
+interface FakeOptions {
+  projects?: Array<typeof GARDEN | typeof MAPLE>;
+  current?: string | null;
+  auto?: boolean;
+  ready?: number;
+  /** What GET /host/projects/:slug/dream answers, past the defaults. */
+  preview?: Record<string, unknown>;
+  /** Run states GET /host/dream/project answers, one per call, the last repeated. */
+  runs?: unknown[];
+}
+
+function fakeHost(options: FakeOptions = {}) {
   const calls: Call[] = [];
+  let list = [...(options.projects ?? [GARDEN])];
+  const runs = [...(options.runs ?? [{ run: null, active: false }])];
   let settings = { auto: options.auto ?? false, provider: "claude-cli", ollamaUrl: "http://127.0.0.1:11434", ollamaModel: null as string | null };
   vi.stubGlobal(
     "fetch",
@@ -54,6 +79,35 @@ function fakeHost(options: { projects?: unknown[]; current?: string | null; auto
         settings = { ...settings, ...patch } as typeof settings;
         return json(settings);
       }
+      if (url === "/host/dream/project") return json(runs.length > 1 ? runs.shift() : runs[0]);
+      const projectRoute = /^\/host\/projects\/([^/]+)\/(dream|delete)$/.exec(url);
+      if (projectRoute) {
+        const slug = decodeURIComponent(projectRoute[1]!);
+        const project = list.find((entry) => entry.slug === slug);
+        if (!project) return json({ ok: false, error: { code: "not_found", message: `No project ${slug}.` } }, 404);
+        if (projectRoute[2] === "delete" && method === "POST") {
+          list = list.filter((entry) => entry.slug !== slug);
+          return json({
+            ok: true,
+            deleted: {
+              slug,
+              name: project.name,
+              folders: project.localPaths,
+              unlinked: slug === "maple-street" ? 2 : 0,
+              unlinkedCalls: [],
+              shelf: { name: project.shelf, removed: slug !== "elmwood-garden", kept: slug === "elmwood-garden" ? "it holds 12 entries" : null },
+              tag: { name: project.tag, removed: true, kept: null },
+            },
+          });
+        }
+        if (projectRoute[2] === "dream" && method === "GET") {
+          return json({ project: slug, provider: "claude-cli", ollamaModel: null, problem: null, sessions: 12, run: null, active: false, ...options.preview });
+        }
+        if (projectRoute[2] === "dream" && method === "POST") {
+          const run = { project: slug, pid: 51, provider: "claude-cli", total: 12, done: 0, queued: 0, startedAt: "2026-12-24T09:00:00.000Z", finishedAt: null, error: null };
+          return json({ started: true, sessions: 12, run, active: true }, 202);
+        }
+      }
       if (url === "/host/updates") return json({ enabled: false, installed: null, latest: null, updateAvailable: false, checkedAt: null, error: null, command: null });
       if (url === "/rpc") {
         const tool = (body as { tool: string }).tool;
@@ -62,7 +116,7 @@ function fakeHost(options: { projects?: unknown[]; current?: string | null; auto
             ok: true,
             tool,
             result: {
-              projects: options.projects ?? [GARDEN],
+              projects: list,
               current: options.current ? { slug: options.current, via: "path" } : null,
               localPathsAvailable: true,
             },
@@ -111,9 +165,10 @@ describe("the Projects screen", () => {
     await screen.findByText(/Auto dream is off/);
     expect(screen.getByRole("link", { name: "Change it in Settings" }).getAttribute("href")).toBe("/settings");
     await screen.findByText("2 finished sessions wait for extraction across the library.");
-    // Read only: nothing is written from here.
+    // Opening the screen writes nothing.
     expect(calls.filter((call) => call.method === "POST" && call.url !== "/rpc")).toEqual([]);
-    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.getByRole("button", { name: "Delete Elmwood Garden" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Dream Elmwood Garden" })).toBeTruthy();
   });
 
   it("names the project the session works in when the host says so, and says when auto dream is on", async () => {
@@ -128,6 +183,96 @@ describe("the Projects screen", () => {
     render(<Projects />);
     await screen.findByText("No projects yet");
     expect(screen.getByText(/Run \/reverie:setup in Claude Code/)).toBeTruthy();
+  });
+});
+
+describe("deleting projects", () => {
+  it("asks first, saying what goes and what stays, then deletes by JSON post and refreshes the list", async () => {
+    const calls = fakeHost({ projects: [GARDEN, MAPLE] });
+    render(<Projects />);
+    fireEvent.click(await screen.findByRole("button", { name: "Delete Maple Street" }));
+
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Delete Maple Street?")).toBeTruthy();
+    expect(within(dialog).getByText(/Goes: the project, its 2 folders on this machine, and its tag and shelf, only where they were made for it and hold nothing\./)).toBeTruthy();
+    expect(within(dialog).getByText(/Stays: every memory \(3 filed with it\)/)).toBeTruthy();
+    // Nothing is deleted until the owner says yes.
+    expect(calls.filter((call) => call.url.endsWith("/delete"))).toEqual([]);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete Maple Street" }));
+    await screen.findByText("Deleted Maple Street.");
+    expect(screen.getByText("2 memories were unlinked from it and stay in the library.")).toBeTruthy();
+    const posted = calls.filter((call) => call.url.endsWith("/delete"));
+    expect(posted).toEqual([{ url: "/host/projects/maple-street/delete", method: "POST", body: {} }]);
+    await waitFor(() => expect(screen.queryByText("Maple Street")).toBeNull());
+    expect(screen.getByText("Elmwood Garden")).toBeTruthy();
+  });
+
+  it("deletes several ticked projects behind one confirm, and says which shelf stayed and why", async () => {
+    const calls = fakeHost({ projects: [GARDEN, MAPLE] });
+    render(<Projects />);
+    fireEvent.click(await screen.findByLabelText("Select Elmwood Garden"));
+    fireEvent.click(screen.getByLabelText("Select Maple Street"));
+    expect(screen.getByText("2 projects selected.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Delete selected" }));
+
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Delete 2 projects?")).toBeTruthy();
+    expect(within(dialog).getByText(/their 3 folders on this machine/)).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete 2 projects" }));
+
+    await screen.findByText("Deleted 2 projects.");
+    expect(screen.getByText("The shelf WRK/ELM stays: it holds 12 entries.")).toBeTruthy();
+    expect(calls.filter((call) => call.url.endsWith("/delete")).map((call) => call.url)).toEqual([
+      "/host/projects/elmwood-garden/delete",
+      "/host/projects/maple-street/delete",
+    ]);
+    await screen.findByText("No projects yet");
+  });
+});
+
+describe("dreaming a project", () => {
+  it("asks first, repeating the warning, naming the provider and how many sessions, then starts and shows progress", async () => {
+    const calls = fakeHost({
+      runs: [
+        { run: null, active: false },
+        { run: { project: "elmwood-garden", pid: 51, provider: "claude-cli", total: 12, done: 2, queued: 1, startedAt: "2026-12-24T09:00:00.000Z", finishedAt: null, error: null }, active: true },
+        { run: { project: "elmwood-garden", pid: 51, provider: "claude-cli", total: 12, done: 12, queued: 4, startedAt: "2026-12-24T09:00:00.000Z", finishedAt: "2026-12-24T09:30:00.000Z", error: null }, active: false },
+      ],
+    });
+    render(<Projects />);
+    fireEvent.click(await screen.findByRole("button", { name: "Dream Elmwood Garden" }));
+
+    const dialog = await screen.findByRole("dialog");
+    await within(dialog).findByText(/12 sessions of Elmwood Garden will be read, oldest first, one at a time\./);
+    const warning = within(dialog).getByText(/^Activating might send data to models\./);
+    expect(warning.className).toContain("text-warning");
+    expect(warning.textContent).toContain("Claude CLI, which sends the transcripts to Anthropic");
+    expect(within(dialog).getByText(/Drafts go to Review, and nothing is kept until you say yes there\./)).toBeTruthy();
+    expect(calls.filter((call) => call.method === "POST" && call.url.endsWith("/dream"))).toEqual([]);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Dream Elmwood Garden" }));
+    await screen.findByText("Dreaming 1 of 12.");
+    expect(calls.filter((call) => call.method === "POST" && call.url.endsWith("/dream"))).toEqual([
+      { url: "/host/projects/elmwood-garden/dream", method: "POST", body: {} },
+    ]);
+    // One run at a time: the button waits while it runs.
+    expect((screen.getByRole("button", { name: "Dream Elmwood Garden" }) as HTMLButtonElement).disabled).toBe(true);
+
+    await screen.findByText("Dreaming 3 of 12. 1 draft so far, waiting in Review.", {}, { timeout: 4000 });
+    await screen.findByText("Dreamed 12 sessions. 4 drafts wait in Review.", {}, { timeout: 4000 });
+  }, 15_000);
+
+  it("says when the provider cannot run, and offers no way to start", async () => {
+    fakeHost({
+      preview: { provider: "ollama", ollamaModel: "llama3.2", problem: "Refused: the endpoint must be on this machine.", sessions: 5 },
+    });
+    render(<Projects />);
+    fireEvent.click(await screen.findByRole("button", { name: "Dream Elmwood Garden" }));
+    const dialog = await screen.findByRole("dialog");
+    await within(dialog).findByText("Refused: the endpoint must be on this machine.");
+    expect(within(dialog).getByText(/The transcripts are read by Ollama \(llama3\.2\), on this machine\./)).toBeTruthy();
+    expect((within(dialog).getByRole("button", { name: "Dream Elmwood Garden" }) as HTMLButtonElement).disabled).toBe(true);
   });
 });
 

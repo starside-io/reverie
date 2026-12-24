@@ -5,7 +5,7 @@ import type { ExportResult } from "../../src/tools/read/export.js";
 import type { HistoryResult } from "../../src/tools/read/history.js";
 import type { RememberResult } from "../../src/tools/write/remember.js";
 import type { TestHost } from "../test-host.js";
-import { candidate, gateHost, SESSION_DATE, turns } from "./harness.js";
+import { candidate, gateHost, turns } from "./harness.js";
 
 /**
  * Gate: supersede, never overwrite. After any mutation the previous content
@@ -133,7 +133,8 @@ describe("supersede, never overwrite", () => {
         target: {
           job: "reconcile",
           material: turns(text),
-          sessionDate: SESSION_DATE,
+          // Proposed at T2, so the session is a day before it: a session date is never in the future.
+          sessionDate: "2026-12-23",
           candidate: candidate({ kind: "preference", body: "Prefers oat milk in coffee, never dairy.", quote: text }),
         },
         draft: { verb: "refine", target: own.memory.call, reason: "Sharper." },

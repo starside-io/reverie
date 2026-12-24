@@ -17,6 +17,7 @@ import { queueProposal } from "../shared/confirm-proposals.js";
 import { readSessionPage, requireReady, type SessionPage } from "../shared/extraction.js";
 import { clearReadyForExtraction, endSession, recordConsolidation, transcriptPointer } from "../shared/host-values.js";
 import {
+  checkSessionDate,
   consolidateOutcome,
   coreOutcome,
   extractOutcome,
@@ -114,6 +115,7 @@ export const tool = defineTool({
   input: z.object({ target: draftTargetSchema, draft: z.unknown() }).strict(),
   async handler(ctx, input): Promise<ProposeDraftResult> {
     const target = input.target;
+    checkSessionDate(ctx, target as { sessionDate?: string });
     // A finished session's page is read again here, so every quote is
     // checked against exactly what draft_context handed over: the material
     // never travels in the target, and no caller can substitute its own.

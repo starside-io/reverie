@@ -1,28 +1,63 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Trash2 } from "lucide-react";
 
-import { dream, type DreamSettings } from "@/client";
+import {
+  dream,
+  projects as projectsHost,
+  type DreamProvider,
+  type DreamSettings,
+  type ProjectDeleted,
+  type ProjectDreamPreview,
+  type ProjectDreamRun,
+  type ProjectDreamState,
+} from "@/client";
+import { ConfirmDialog } from "@/app/components/confirm";
+import { DREAM_WARNING_LEAD } from "@/app/components/dream";
 import { PageHeader } from "@/app/components/page-header";
 import { Failure, Loading } from "@/app/components/states";
 import { EmptyState } from "@/ds/empty-state";
 import { SectionCard } from "@/ds/section-card";
 import { hrefOf, shelfHref, useLinkHandler } from "@/lib/router";
-import { useRpc } from "@/lib/use-rpc";
+import { invalidate, useRpc } from "@/lib/use-rpc";
 import type { ProjectEntry, ProjectsResult, ReadySessionsResult } from "@/types";
+import { Button } from "@/ui/button";
 
 /**
- * Projects: the registry memory.projects returns, read only. Each project
- * with its repository, shelf (a link into the Library), tag, memory count and
- * the folders registered on this machine. Projects are made and changed in
- * /reverie:setup, not here. Says whether auto dream is on, and how many
- * finished sessions wait for extraction across the library: the waiting list
- * is not kept per project, so it is not split here.
+ * Projects: the registry memory.projects returns. Each project with its
+ * repository, shelf (a link into the Library), tag, memory count and the
+ * folders registered on this machine. Projects are made and changed in
+ * /reverie:setup; here they can be deleted, one or several at once, each
+ * delete behind a confirm that says what goes and what stays, and a
+ * project's past Claude Code sessions can be dreamed, behind a confirm that
+ * repeats the warning, names the provider and says how many sessions will be
+ * read. One dream runs at a time, in the background on the host; its
+ * progress is plain text on the project's card. Says whether auto dream is
+ * on, and how many finished sessions wait for extraction across the library.
  */
+
+/** How often a running project dream is asked how far it got. */
+const DREAM_POLL_MS = 2000;
+
+const PROVIDER_LABEL: Record<DreamProvider, string> = {
+  "claude-cli": "Claude CLI",
+  ollama: "Ollama",
+};
 
 export function Projects() {
   const projects = useRpc<ProjectsResult>("memory.projects");
   const waiting = useRpc<ReadySessionsResult>("memory.draft_context", { job: "extract" });
   const [auto, setAuto] = useState<DreamSettings | null>(null);
   const onLink = useLinkHandler();
+
+  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+  const [toDelete, setToDelete] = useState<ProjectEntry[] | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleteReport, setDeleteReport] = useState<string[] | null>(null);
+
+  const [toDream, setToDream] = useState<{ project: ProjectEntry; preview: ProjectDreamPreview | null; error: string | null } | null>(null);
+  const [starting, setStarting] = useState(false);
+  const [dreamState, setDreamState] = useState<ProjectDreamState | null>(null);
 
   useEffect(() => {
     void dream
@@ -31,12 +66,98 @@ export function Projects() {
       .catch(() => setAuto(null));
   }, []);
 
+  const refreshDream = useCallback(() => {
+    void projectsHost
+      .dreamState()
+      .then(setDreamState)
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => refreshDream(), [refreshDream]);
+
+  // Poll while a run is going; once it stops, the waiting count may have moved.
+  const wasActive = useRef(false);
+  const reloadWaiting = waiting.reload;
+  useEffect(() => {
+    const active = dreamState?.active ?? false;
+    if (wasActive.current && !active) reloadWaiting();
+    wasActive.current = active;
+    if (!active) return;
+    const timer = setInterval(refreshDream, DREAM_POLL_MS);
+    return () => clearInterval(timer);
+  }, [dreamState?.active, refreshDream, reloadWaiting]);
+
   if (projects.error) return <Failure error={projects.error} />;
   if (!projects.data) return <Loading lines={6} />;
 
   const list = projects.data.projects;
   const current = projects.data.current?.slug ?? null;
   const ready = waiting.data?.ready.length ?? null;
+  const chosen = list.filter((project) => selected.has(project.slug));
+
+  function toggle(slug: string, on: boolean) {
+    setSelected((before) => {
+      const next = new Set(before);
+      if (on) next.add(slug);
+      else next.delete(slug);
+      return next;
+    });
+  }
+
+  function askDelete(targets: ProjectEntry[]) {
+    setDeleteError(null);
+    setToDelete(targets);
+  }
+
+  async function confirmDelete() {
+    if (!toDelete) return;
+    setDeleting(true);
+    setDeleteError(null);
+    const done: ProjectDeleted[] = [];
+    const failed: string[] = [];
+    for (const project of toDelete) {
+      try {
+        done.push(await projectsHost.remove(project.slug));
+      } catch (caught) {
+        failed.push(`Could not delete ${project.name}: ${caught instanceof Error ? caught.message : String(caught)}`);
+      }
+    }
+    setDeleting(false);
+    if (done.length === 0 && failed.length > 0) {
+      setDeleteError(failed.join(" "));
+      return;
+    }
+    setToDelete(null);
+    setSelected(new Set());
+    setDeleteReport([...deleteSummary(done), ...failed]);
+    invalidate();
+  }
+
+  async function askDream(project: ProjectEntry) {
+    setToDream({ project, preview: null, error: null });
+    try {
+      const preview = await projectsHost.dreamPreview(project.slug);
+      setToDream({ project, preview, error: null });
+    } catch (caught) {
+      setToDream({ project, preview: null, error: caught instanceof Error ? caught.message : String(caught) });
+    }
+  }
+
+  async function confirmDream() {
+    if (!toDream) return;
+    setStarting(true);
+    try {
+      const answer = await projectsHost.dream(toDream.project.slug);
+      setDreamState({ run: answer.run, active: answer.active });
+      setToDream(null);
+    } catch (caught) {
+      setToDream({ ...toDream, error: caught instanceof Error ? caught.message : String(caught) });
+    } finally {
+      setStarting(false);
+    }
+  }
+
+  const running = dreamState?.active ? (dreamState.run?.project ?? null) : null;
 
   return (
     <div className="space-y-6">
@@ -50,7 +171,7 @@ export function Projects() {
           <p>
             {auto.auto
               ? "Auto dream is on: when a session in one of these projects ends, memories are drafted from it and wait in Review."
-              : "Auto dream is off: memories are drafted from finished sessions only when you run /reverie:dream."}{" "}
+              : "Auto dream is off: memories are drafted from finished sessions only when you run /reverie:dream, or dream a project here."}{" "}
             <a href={hrefOf({ name: "settings" })} onClick={onLink} className="text-foreground underline underline-offset-2">
               Change it in Settings
             </a>
@@ -65,26 +186,205 @@ export function Projects() {
         ) : null}
       </div>
 
+      {deleteReport ? (
+        <div className="space-y-1 text-sm" role="status">
+          {deleteReport.map((line) => (
+            <p key={line}>{line}</p>
+          ))}
+        </div>
+      ) : null}
+
       {list.length === 0 ? (
         <EmptyState
           title="No projects yet"
           description="Run /reverie:setup in Claude Code to register a project: its repository, its shelf and tag, and the folders on this machine that hold it."
         />
       ) : (
-        <div className="grid gap-4 lg:grid-cols-2">
-          {list.map((project) => (
-            <ProjectCard
-              key={project.slug}
-              project={project}
-              current={project.slug === current}
-              localPathsAvailable={projects.data?.localPathsAvailable ?? false}
-              onLink={onLink}
-            />
-          ))}
-        </div>
+        <>
+          <div className="flex flex-wrap items-center gap-3 text-sm">
+            <p className="text-muted-foreground">
+              {chosen.length === 0
+                ? "Tick projects to delete several at once."
+                : `${chosen.length} ${chosen.length === 1 ? "project" : "projects"} selected.`}
+            </p>
+            {chosen.length > 0 ? (
+              <>
+                <Button size="sm" variant="destructive" onClick={() => askDelete(chosen)}>
+                  Delete selected
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => setSelected(new Set())}>
+                  Clear selection
+                </Button>
+              </>
+            ) : null}
+          </div>
+
+          <div className="grid gap-4 lg:grid-cols-2">
+            {list.map((project) => (
+              <ProjectCard
+                key={project.slug}
+                project={project}
+                current={project.slug === current}
+                localPathsAvailable={projects.data?.localPathsAvailable ?? false}
+                onLink={onLink}
+                selected={selected.has(project.slug)}
+                onSelect={(on) => toggle(project.slug, on)}
+                onDelete={() => askDelete([project])}
+                onDream={() => void askDream(project)}
+                dreamDisabled={running !== null}
+                run={dreamState?.run?.project === project.slug ? dreamState.run : null}
+                runActive={running === project.slug}
+              />
+            ))}
+          </div>
+        </>
       )}
+
+      <ConfirmDialog
+        open={toDelete !== null}
+        onOpenChange={(open) => {
+          if (!open && !deleting) setToDelete(null);
+        }}
+        title={toDelete && toDelete.length === 1 ? `Delete ${toDelete[0]!.name}?` : `Delete ${toDelete?.length ?? 0} projects?`}
+        action={toDelete && toDelete.length === 1 ? `Delete ${toDelete[0]!.name}` : `Delete ${toDelete?.length ?? 0} projects`}
+        destructive
+        pending={deleting}
+        onConfirm={() => void confirmDelete()}
+      >
+        {toDelete ? <DeleteText projects={toDelete} /> : null}
+        {deleteError ? <p className="text-negative">{deleteError}</p> : null}
+      </ConfirmDialog>
+
+      <ConfirmDialog
+        open={toDream !== null}
+        onOpenChange={(open) => {
+          if (!open && !starting) setToDream(null);
+        }}
+        title={toDream ? `Dream ${toDream.project.name}?` : "Dream"}
+        action={toDream ? `Dream ${toDream.project.name}` : "Dream"}
+        pending={starting}
+        disabled={!dreamCanStart(toDream?.preview ?? null)}
+        onConfirm={() => void confirmDream()}
+      >
+        {toDream ? <DreamText name={toDream.project.name} preview={toDream.preview} /> : null}
+        {toDream?.error ? <p className="text-negative">{toDream.error}</p> : null}
+      </ConfirmDialog>
     </div>
   );
+}
+
+function dreamCanStart(preview: ProjectDreamPreview | null): boolean {
+  return preview !== null && preview.problem === null && preview.sessions > 0 && !preview.active;
+}
+
+function plural(count: number, one: string, many: string): string {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+/** What the owner is told after a delete: what went, what stayed and why. */
+function deleteSummary(done: ProjectDeleted[]): string[] {
+  if (done.length === 0) return [];
+  const unlinked = done.reduce((sum, entry) => sum + entry.unlinked, 0);
+  const lines = [
+    done.length === 1 ? `Deleted ${done[0]!.name}.` : `Deleted ${plural(done.length, "project", "projects")}.`,
+  ];
+  if (unlinked > 0) {
+    lines.push(`${plural(unlinked, "memory was", "memories were")} unlinked from ${done.length === 1 ? "it" : "them"} and stay in the library.`);
+  }
+  for (const entry of done) {
+    for (const home of [entry.shelf, entry.tag]) {
+      if (home && !home.removed && home.kept) {
+        const what = home === entry.shelf ? `The shelf ${home.name}` : `The tag #${home.name}`;
+        lines.push(`${what} stays: ${home.kept}.`);
+      }
+    }
+  }
+  return lines;
+}
+
+function DeleteText({ projects }: { projects: ProjectEntry[] }) {
+  const folders = projects.reduce((sum, project) => sum + project.localPaths.length, 0);
+  const memories = projects.reduce((sum, project) => sum + project.memoryCount, 0);
+  const one = projects.length === 1;
+  return (
+    <>
+      {one ? null : (
+        <ul className="text-foreground list-disc pl-5">
+          {projects.map((project) => (
+            <li key={project.slug}>{project.name}</li>
+          ))}
+        </ul>
+      )}
+      <p>
+        Goes: {one ? "the project" : "the projects"},{" "}
+        {folders === 0
+          ? `${one ? "its" : "their"} folders on this machine (none is registered)`
+          : `${one ? "its" : "their"} ${plural(folders, "folder", "folders")} on this machine`}
+        , and {one ? "its" : "their"} tag and shelf, only where they were made for {one ? "it" : "them"} and hold nothing.
+      </p>
+      <p>
+        Stays: every memory{memories > 0 ? ` (${memories} filed with ${one ? "it" : "them"})` : ""}. A memory scoped to{" "}
+        {one ? "the project" : "one of them"} stays in the library, linked to no project. Nothing on disk is touched.
+      </p>
+    </>
+  );
+}
+
+function DreamText({ name, preview }: { name: string; preview: ProjectDreamPreview | null }) {
+  if (preview === null) return <p>Looking for the sessions of {name} on this machine.</p>;
+  const provider =
+    preview.provider === "ollama"
+      ? `Ollama${preview.ollamaModel ? ` (${preview.ollamaModel})` : ""}, on this machine`
+      : "Claude CLI, which sends the transcripts to Anthropic, as any Claude Code session does";
+  return (
+    <>
+      <p className="text-warning">
+        {DREAM_WARNING_LEAD} The transcripts are read by {provider}.
+      </p>
+      <p>
+        {preview.sessions === 0
+          ? `No session of ${name} is left to dream: every one in its folders was read before, or none is there.`
+          : `${plural(preview.sessions, "session", "sessions")} of ${name} will be read, oldest first, one at a time. Sessions with nothing worth keeping are skipped.`}
+      </p>
+      {preview.problem ? <p className="text-negative">{preview.problem}</p> : null}
+      {preview.active && preview.run ? (
+        <p className="text-negative">A dream is already running for {preview.run.project}. One runs at a time.</p>
+      ) : null}
+      <p>Drafts go to Review, and nothing is kept until you say yes there. This works whether auto dream is on or off.</p>
+    </>
+  );
+}
+
+/** A cloud with Zs, in the stroke style of the other icons. */
+function DreamIcon() {
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className="size-4"
+    >
+      <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />
+      <path d="M7.5 12.5h3l-3 3h3" strokeWidth="1.5" />
+      <path d="M13 10.5h2l-2 2h2" strokeWidth="1.5" />
+    </svg>
+  );
+}
+
+function runText(run: ProjectDreamRun, active: boolean): string {
+  if (active) {
+    if (run.total === 0) return "Dreaming: finding its sessions.";
+    const at = Math.min(run.done + 1, run.total);
+    return `Dreaming ${at} of ${run.total}.${run.queued > 0 ? ` ${plural(run.queued, "draft", "drafts")} so far, waiting in Review.` : ""}`;
+  }
+  if (run.finishedAt === null) return `The last dream stopped after ${run.done} of ${run.total} sessions.`;
+  if (run.error) return `The last dream stopped after ${run.done} of ${run.total} sessions: ${run.error}`;
+  return `Dreamed ${plural(run.done, "session", "sessions")}. ${plural(run.queued, "draft waits", "drafts wait")} in Review.`;
 }
 
 function ProjectCard({
@@ -92,14 +392,59 @@ function ProjectCard({
   current,
   localPathsAvailable,
   onLink,
+  selected,
+  onSelect,
+  onDelete,
+  onDream,
+  dreamDisabled,
+  run,
+  runActive,
 }: {
   project: ProjectEntry;
   current: boolean;
   localPathsAvailable: boolean;
   onLink: (event: React.MouseEvent<HTMLAnchorElement>) => void;
+  selected: boolean;
+  onSelect: (on: boolean) => void;
+  onDelete: () => void;
+  onDream: () => void;
+  dreamDisabled: boolean;
+  run: ProjectDreamRun | null;
+  runActive: boolean;
 }) {
   return (
-    <SectionCard title={project.name} description={project.description ?? undefined}>
+    <SectionCard
+      title={
+        <span className="flex items-center gap-2">
+          <input
+            type="checkbox"
+            className="accent-primary size-4"
+            aria-label={`Select ${project.name}`}
+            checked={selected}
+            onChange={(event) => onSelect(event.currentTarget.checked)}
+          />
+          {project.name}
+        </span>
+      }
+      description={project.description ?? undefined}
+      action={
+        <div className="flex items-center gap-1">
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label={`Dream ${project.name}`}
+            title={`Dream ${project.name}`}
+            disabled={dreamDisabled}
+            onClick={onDream}
+          >
+            <DreamIcon />
+          </Button>
+          <Button variant="ghost" size="icon-sm" aria-label={`Delete ${project.name}`} title={`Delete ${project.name}`} onClick={onDelete}>
+            <Trash2 className="size-4" aria-hidden="true" />
+          </Button>
+        </div>
+      }
+    >
       <dl className="grid grid-cols-[8rem_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-sm">
         <dt className="text-muted-foreground">Repository</dt>
         <dd className="break-all">{project.repoUrl ?? "None recorded."}</dd>
@@ -138,6 +483,7 @@ function ProjectCard({
           )}
         </dd>
       </dl>
+      {run ? <p className="text-muted-foreground mt-3 text-sm">{runText(run, runActive)}</p> : null}
       {current ? <p className="text-muted-foreground mt-3 text-sm">This session works in this project.</p> : null}
       {project.archived ? <p className="text-muted-foreground mt-3 text-sm">This project is archived.</p> : null}
     </SectionCard>

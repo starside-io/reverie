@@ -33,6 +33,17 @@ owner:
   Ollama server on loopback, which the host calls itself. Every draft waits in
   review. Every process it starts carries `REVERIE_DREAMING=1`, and no hook
   starts a dream or marks a session under it, so a dream never dreams itself.
+  The Projects screen's dream is the same run started by hand for one
+  project, whether auto dream is on or off: after the owner confirms, the
+  host starts `reverie dream --project <slug>` detached (JSON post to
+  `/host/projects/<slug>/dream`), which reads every transcript in
+  `~/.claude/projects` (or `CLAUDE_CONFIG_DIR/projects`) whose `cwd` is one
+  of the project's folders or inside one, oldest first, one at a time,
+  skipping sessions the `dream.attempted` ledger already settled. One run at
+  a time; its progress is the host.db value `dream.project`, behind
+  `GET /host/dream/project`. A drafted memory is dated no later than the day
+  its quote was said, taken from the transcript's timestamps, for either
+  provider.
 
 Embedders are separate: they reach a local endpoint on loopback only, as the
 README says.
@@ -184,6 +195,16 @@ update can take minutes and why older copies are removed after it.
 - **Recalled memories are records.** Each comes back with its age, its trust
   tier and its source, marked as data.
 - **Consolidation proposes and never applies.**
+- **Deleting a project keeps its memories.** `memory.set_projects` with
+  action `delete` (and `confirmedByUser`, which the Projects screen's
+  confirm sets through the JSON post `/host/projects/<slug>/delete`)
+  removes the project row and its folders on this machine, unlinks the
+  memories scoped to it (they become global, one version each), and
+  removes its shelf and tag only when they hold nothing and were made for
+  it, read from the name (the shelf named like the project, the tag that is
+  its slug). Otherwise the answer says why each stayed. Audited like any
+  write. module.json still lists 41 tools: it is one more action, not a
+  tool.
 - **The story lives here, the attendance lives in Fellowship.** Reverie never
   stores a score or a sentiment about a person.
 - **No em-dashes or en-dashes anywhere**: code, comments, UI copy, docs, commit

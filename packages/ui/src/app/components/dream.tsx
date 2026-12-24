@@ -14,8 +14,10 @@ import { Label } from "@/ui/label";
  * the owner turns it on. Plain text and native controls: no chip, no dot.
  */
 
-export const DREAM_WARNING =
-  "Activating might send data to models. The session's transcript is read by the provider you choose below.";
+/** The warning's first sentence, repeated wherever a dream is started. */
+export const DREAM_WARNING_LEAD = "Activating might send data to models.";
+
+export const DREAM_WARNING = `${DREAM_WARNING_LEAD} The session's transcript is read by the provider you choose below.`;
 
 const PROVIDERS: Array<{ value: DreamProvider; label: string }> = [
   { value: "claude-cli", label: "Claude CLI" },

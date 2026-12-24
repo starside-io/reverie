@@ -9,10 +9,12 @@ import { z } from "zod";
 
 import {
   createProject,
+  deleteProject,
   getProject,
   projectView,
   proposeProjectHome,
   updateProject,
+  type HomeOutcome,
   type ProjectHomeProposal,
   type ProjectView,
 } from "../../domain/projects.js";
@@ -22,6 +24,7 @@ import { projectSlugSchema } from "../../schemas/project.js";
 import { shelfPathSchema } from "../../schemas/shelf.js";
 import { tagSlugSchema } from "../../schemas/tag.js";
 import { defineTool, ToolError, type ToolContext } from "../registry.js";
+import { confirmedByUser } from "../shared/inputs.js";
 import { normaliseFolder } from "../shared/project.js";
 
 const NAME_MAX = 120;
@@ -88,6 +91,12 @@ export const setProjectsInputSchema = z.discriminatedUnion("action", [
   }),
   z.object({ action: z.literal("add_folder"), slug: projectSlugSchema, path: folder }),
   z.object({ action: z.literal("remove_folder"), path: folder }),
+  /**
+   * Removes the project, its folders on this machine, and its shelf and tag
+   * when they were made for it and are empty. Memories scoped to it are
+   * unlinked and stay. confirmedByUser: the owner said yes to this project.
+   */
+  z.object({ action: z.literal("delete"), slug: projectSlugSchema, confirmedByUser }),
 ]);
 
 export type SetProjectsInput = z.input<typeof setProjectsInputSchema>;
@@ -103,6 +112,21 @@ export interface SetProjectsResult {
   folders: string[] | null;
   /** False when nothing needed changing. */
   changed: boolean;
+  /** For delete: what went and what stayed. */
+  deleted: ProjectDeleted | null;
+}
+
+export interface ProjectDeleted {
+  slug: string;
+  name: string;
+  /** Folders on this machine that were the project's, now unregistered. Null when the host keeps none. */
+  folders: string[] | null;
+  /** Memories that were scoped to the project. They stay in the library, now global. */
+  unlinked: number;
+  /** The call numbers of those memories. */
+  unlinkedCalls: string[];
+  shelf: HomeOutcome | null;
+  tag: HomeOutcome | null;
 }
 
 const NO_FOLDERS_MESSAGE =
@@ -146,7 +170,7 @@ export const tool = defineTool({
   title: "Set projects",
   kind: "write",
   summary:
-    "The project registry. propose shows the shelf and tag a new project would get, writing nothing. create records a project with its repository (stored as github.com/owner/name), its shelf and tag (the proposed ones unless told otherwise) and optional folders. rename, set (repository, shelf, tag, description; null clears) and archive change one. add_folder and remove_folder register the folders on this machine that are the project; folder paths go to the host, never the silo, and a folder belongs to at most one project.",
+    "The project registry. propose shows the shelf and tag a new project would get, writing nothing. create records a project with its repository (stored as github.com/owner/name), its shelf and tag (the proposed ones unless told otherwise) and optional folders. rename, set (repository, shelf, tag, description; null clears) and archive change one. add_folder and remove_folder register the folders on this machine that are the project; folder paths go to the host, never the silo, and a folder belongs to at most one project. delete, only after the owner said yes (confirmedByUser), removes the project and its folders, and its shelf and tag when they were made for it and are empty; memories scoped to it are unlinked and stay in the library.",
   input: setProjectsInputSchema,
   async handler(ctx, input): Promise<SetProjectsResult> {
     const base: SetProjectsResult = {
@@ -156,6 +180,7 @@ export const tool = defineTool({
       created: { shelf: null, tag: null },
       folders: null,
       changed: false,
+      deleted: null,
     };
 
     switch (input.action) {
@@ -286,6 +311,31 @@ export const tool = defineTool({
           changed: true,
         };
       }
+
+      case "delete": {
+        const project = await getProject(ctx.db, input.slug);
+        const folders = await foldersOf(ctx, project.slug);
+        const gone = await deleteProject(ctx.db, project.slug, { actor: ctx.actor, at: ctx.now });
+        const port = ctx.ports.settings.localPaths;
+        if (port && folders) {
+          for (const path of folders) await port.remove(path);
+        }
+        return {
+          ...base,
+          changed: true,
+          deleted: {
+            slug: gone.slug,
+            name: gone.name,
+            folders,
+            unlinked: gone.unlinked.length,
+            unlinkedCalls: gone.unlinked.map((memory) => memory.callNumber),
+            shelf: gone.shelf,
+            tag: gone.tag,
+          },
+        };
+      }
     }
   },
+  auditIds: (_input, result) =>
+    result?.deleted ? { calls: result.deleted.unlinkedCalls } : undefined,
 });

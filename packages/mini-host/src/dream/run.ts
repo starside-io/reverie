@@ -46,8 +46,11 @@ export const DREAMING_ENV = "REVERIE_DREAMING";
 /** The host.db value that records which sessions auto dream has claimed. */
 export const DREAM_LEDGER_KEY = "dream.attempted";
 
-/** The most ledger entries kept; the oldest drop first. Starting value. */
-export const DREAM_LEDGER_MAX = 500;
+/**
+ * The most ledger entries kept; the oldest drop first. Starting value. Room
+ * for every past session a project dream reads, so none is read twice.
+ */
+export const DREAM_LEDGER_MAX = 5000;
 
 /** The most sessions the idle fallback dreams per start. Starting value. */
 export const DREAM_PENDING_MAX = 3;
@@ -237,8 +240,8 @@ async function filterSession(host: MiniHost, sessionId: string, now: Date): Prom
   return verdict.dream ? null : verdict.reason;
 }
 
-/** One claimed session, through the filter and the provider. */
-async function dreamClaimed(
+/** One claimed session, through the filter and the provider. The project dream (project.ts) runs it too. */
+export async function dreamClaimed(
   host: MiniHost,
   sessionId: string,
   folder: string,

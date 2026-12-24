@@ -129,6 +129,41 @@ export function findQuote(material: Material, quote: string): QuoteMatch | null 
   return best;
 }
 
+/** The UTC day of a turn's `at`, or null when it has none or it is not a time. */
+export function turnDay(at: string | undefined): string | null {
+  if (at === undefined) return null;
+  const time = Date.parse(at);
+  if (Number.isNaN(time)) return null;
+  return new Date(time).toISOString().slice(0, 10);
+}
+
+/**
+ * The day the quoted words were said: the day of the turn the quote was found
+ * in, else the last day any turn of the material carries (the end of what was
+ * read), else null. A file has no such day.
+ */
+export function saidOn(material: Material, match: QuoteMatch): string | null {
+  if (material.kind === "file") return null;
+  const own = turnDay(material.turns[match.at]?.at);
+  if (own !== null) return own;
+  let last: string | null = null;
+  for (const turn of material.turns) {
+    const day = turnDay(turn.at);
+    if (day !== null && (last === null || day > last)) last = day;
+  }
+  return last;
+}
+
+/**
+ * When a drafted memory is dated: the drafter's occurredOn, but never later
+ * than the day its quote was said, when the material says when that was. A
+ * drafter that dates a past session's memory to the day it runs is brought
+ * back to the session; an earlier day it resolved ("last Tuesday") is kept.
+ */
+export function draftedOccurredOn(occurredOn: string, said: string | null): string {
+  return said !== null && occurredOn > said ? said : occurredOn;
+}
+
 /** The trust of the material as a whole: its least trusted part. */
 export function materialTrust(material: Material): TrustTier {
   if (material.kind === "file") return material.trust;

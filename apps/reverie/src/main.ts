@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -19,17 +20,19 @@ import {
   processAlive,
   resolveHostDbPath,
   runAutoDream,
+  runProjectDream,
   runStdioServer,
   serveMiniHost,
   sessionFromEnvironment,
   startMiniHost,
   UI_DIR_ENV,
   verifySnapshot,
+  type ClaudeRunner,
   type MiniHost,
 } from "@reverie/mini-host";
 
 import { formatReport, runEval, writeReport } from "./eval.js";
-import { readStdin, runHook } from "./hook.js";
+import { readStdin, runHook, spawnDreamDetached } from "./hook.js";
 
 /**
  * The standalone binary. docs/SPEC.md section 21. Lifted from Fellowship's
@@ -96,6 +99,11 @@ export const USAGE = `reverie <command>
                            passes. Drafts wait in review.
         [--auto --pending] The idle fallback the SessionStart hook starts: a
                            few waiting sessions in registered projects.
+        [--project <slug>] Dream a project's past Claude Code sessions, the
+                           ones in its folders not dreamed yet, oldest first,
+                           one at a time, with the provider set in Settings,
+                           whether auto dream is on or off. What the Projects
+                           screen starts. Drafts wait in review.
   eval                     Score recall on the fixture corpus (eval/corpus.json)
                            in a throwaway silo: full text alone, then with each
                            embedder. Scores, not gates. Touches no live file.
@@ -125,6 +133,8 @@ export interface Io {
   err(text: string): void;
   /** All of stdin, for `hook`. Absent reads as empty. */
   stdin?: () => Promise<string>;
+  /** For a test of `dream --project`: where claude is, and what runs it, so no claude starts. */
+  dream?: { claudePath?: string | null; runClaude?: ClaudeRunner };
 }
 
 export const processIo: Io = {
@@ -236,7 +246,7 @@ export async function run(argv: string[], io: Io = processIo): Promise<number> {
       });
 
     case "dream":
-      return argv.includes("--auto") ? autoDream(argv, io) : dream(io);
+      return argv.includes("--project") ? projectDream(argv, io) : argv.includes("--auto") ? autoDream(argv, io) : dream(io);
 
     case "eval":
       return evalCommand(argv, io);
@@ -328,7 +338,13 @@ async function serve(argv: string[], io: Io): Promise<number> {
   const ui = uiDir(io.env);
   let running: Awaited<ReturnType<typeof serveMiniHost>>;
   try {
-    running = await serveMiniHost({ env: io.env, uiDir: ui, ...(port === undefined ? {} : { port }) });
+    running = await serveMiniHost({
+      env: io.env,
+      uiDir: ui,
+      ...(port === undefined ? {} : { port }),
+      // The Projects screen's dream: this binary's own dream command, detached.
+      launchDream: (args) => spawnDreamDetached(args, { cwd: homedir(), env: io.env }),
+    });
   } catch (error) {
     if (error instanceof HostAlreadyRunning) {
       io.err(`${error.message}\n`);
@@ -716,6 +732,42 @@ async function autoDream(argv: string[], io: Io): Promise<number> {
     for (const entry of outcomes) {
       io.out(`${entry.session}  ${entry.outcome}${entry.queued !== undefined ? `, ${entry.queued} queued for review` : ""}\n`);
     }
+    return 0;
+  });
+}
+
+/**
+ * The project dream: what the Projects screen starts detached, and safe to
+ * run by hand. Walks the project's past Claude Code sessions not yet
+ * dreamed, oldest first, one at a time, through the filter and the provider
+ * picked in Settings, whether auto dream is on or off. One line per session;
+ * the progress and every outcome are recorded in host.db.
+ */
+async function projectDream(argv: string[], io: Io): Promise<number> {
+  const index = argv.indexOf("--project");
+  const slug = argv[index + 1];
+  if (!slug || slug.startsWith("--")) {
+    io.err("reverie dream --project takes a project slug.\n");
+    return 2;
+  }
+  return withHost(io, async (host) => {
+    const result = await runProjectDream(host, slug, {
+      env: io.env,
+      ...(io.dream?.claudePath === undefined ? {} : { claudePath: io.dream.claudePath }),
+      ...(io.dream?.runClaude ? { runClaude: io.dream.runClaude } : {}),
+      onSession: (entry, at, total) => {
+        io.out(`${at + 1}/${total}  ${entry.session}  ${entry.outcome}${entry.queued ? `, ${entry.queued} queued for review` : ""}\n`);
+      },
+    });
+    if (!result.ran) {
+      io.err(`${result.reason}\n`);
+      return 1;
+    }
+    io.out(
+      result.total === 0
+        ? `No session of ${slug} is left to dream.\n`
+        : `Read ${result.total} ${result.total === 1 ? "session" : "sessions"} of ${slug}: ${result.queued} ${result.queued === 1 ? "draft" : "drafts"} wait in review.\n`,
+    );
     return 0;
   });
 }

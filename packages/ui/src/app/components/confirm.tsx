@@ -26,6 +26,7 @@ export function ConfirmDialog({
   action,
   destructive = false,
   pending = false,
+  disabled = false,
   error,
   onConfirm,
 }: {
@@ -37,6 +38,8 @@ export function ConfirmDialog({
   action: string;
   destructive?: boolean;
   pending?: boolean;
+  /** The action cannot run: the dialog says why. */
+  disabled?: boolean;
   error?: RpcError | undefined;
   onConfirm: () => void;
 }) {
@@ -54,7 +57,7 @@ export function ConfirmDialog({
           <DialogClose asChild>
             <Button variant="outline">Cancel</Button>
           </DialogClose>
-          <Button variant={destructive ? "destructive" : "default"} disabled={pending} onClick={onConfirm}>
+          <Button variant={destructive ? "destructive" : "default"} disabled={pending || disabled} onClick={onConfirm}>
             {pending ? "Working..." : action}
           </Button>
         </DialogFooter>

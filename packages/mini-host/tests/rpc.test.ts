@@ -160,7 +160,8 @@ describe("the review queue", () => {
       const context = (await host.api.invoke("memory.draft_context", {
         job: "extract",
         material: { kind: "turns", turns: [{ role: "user", text: said }] },
-        sessionDate: "2026-12-27",
+        // A session date is never in the future.
+        sessionDate: "2026-12-23",
       })) as { target: unknown };
       const proposed = (await host.api.invoke("memory.propose_draft", {
         target: context.target,

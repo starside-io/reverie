@@ -126,6 +126,15 @@ function cliPath(): string {
  * again. Its output goes nowhere; what it did is recorded in host.db.
  */
 export const launchDreamDetached: DreamLauncher = (args, options) => {
+  spawnDreamDetached(args, options);
+};
+
+/**
+ * The same, answering the child's pid: the host's launcher for a project
+ * dream (`reverie dream --project <slug>`), which records the pid so one
+ * runs at a time.
+ */
+export function spawnDreamDetached(args: string[], options: { cwd: string; env: NodeJS.ProcessEnv }): number | undefined {
   const child = spawn(process.execPath, [...process.execArgv, cliPath(), "dream", ...args], {
     cwd: options.cwd,
     env: { ...options.env, [DREAMING_ENV]: "1" },
@@ -134,7 +143,8 @@ export const launchDreamDetached: DreamLauncher = (args, options) => {
   });
   child.once("error", () => undefined);
   child.unref();
-};
+  return child.pid;
+}
 
 function launch(io: HookIo, args: string[], cwd: string): void {
   try {

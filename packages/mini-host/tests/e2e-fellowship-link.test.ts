@@ -169,7 +169,8 @@ describe("one telling of a party, over stdio, with a people module stand-in", ()
       const context = await memory<{ target: Record<string, unknown> }>("memory_draft_context", {
         job: "extract",
         material: { kind: "turns", turns: [{ role: "user", text: telling }] },
-        sessionDate: "2026-12-27",
+        // A session date is never in the future.
+        sessionDate: "2026-12-24",
       });
       const proposed = await memory<{ queued: Array<{ id: string }>; rejected: unknown[] }>("memory_propose_draft", {
         target: context.target,

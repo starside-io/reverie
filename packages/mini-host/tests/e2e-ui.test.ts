@@ -101,7 +101,8 @@ describe("the UI's calls, end to end on a throwaway silo", () => {
       const context = await rpc<{ target: unknown }>("memory.draft_context", {
         job: "extract",
         material: { kind: "turns", turns: [{ role: "user", text: said }] },
-        sessionDate: "2026-12-27",
+        // A session date is never in the future.
+        sessionDate: "2026-12-23",
       });
       await rpc("memory.propose_draft", {
         target: context.target,
@@ -128,7 +129,7 @@ describe("the UI's calls, end to end on a throwaway silo", () => {
       const proposal = waiting.proposals[0]!;
       // What the review screen shows: the verb's tool, the proposed shelf, the quote, the group.
       expect(proposal).toMatchObject({ tool: "memory.remember", payload: { shelf: "LIF/GTH", draft: { quote: said } } });
-      expect(proposal.group.title).toBe("Session of 2026-12-27");
+      expect(proposal.group.title).toBe("Session of 2026-12-23");
 
       const confirmed = await decide(proposal.id, "confirm");
       expect(confirmed.status).toBe(200);

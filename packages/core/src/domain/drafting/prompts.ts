@@ -32,6 +32,7 @@ export const EXTRACT_RULES: readonly string[] = [
   "Pick the shelf from the shelf list by its description. When you cannot tell, give null and it waits on Returns.",
   "Pick tags from the tag list first. A new tag is allowed, and the owner sees it marked as new.",
   "occurredOn is when it happened, not when it was said. For a preference or a procedure it is the day it was established.",
+  "A turn shows the day it was said, when the material has one. occurredOn is that day unless the material says it happened earlier, and never a later day: a memory drafted from a past session is dated from that session, not from today.",
   "People stay names. Give a person's uri only when the people module resolved that name to exactly one person; when it could be more than one, list every candidate and leave uri null, and the owner is asked.",
   "Only name people the material names. Never add a guest the material does not mention.",
   "An episode that is an occasion with people present may carry an occasion title and type. Its participants are the episode's attendees.",

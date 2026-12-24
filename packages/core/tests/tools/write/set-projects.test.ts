@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { SetProjectsResult } from "../../../src/tools/write/set-projects.js";
 import { testHost, type TestHost } from "../../test-host.js";
-import { NOW, siloText } from "./helpers.js";
+import { NOW, remember, siloText, versions } from "./helpers.js";
 
 const FOLDER = "/Users/jane.doe/code/glowfish-app";
 const WORKTREE = "/Users/jane.doe/code/glowfish-worktree";
@@ -178,6 +178,79 @@ describe("memory.set_projects", () => {
     } finally {
       await bare.close();
     }
+  });
+
+  it("deletes a project, its folders, and its empty shelf and tag, and unlinks its memories", async () => {
+    await set({ action: "create", slug: "glowfish", name: "Glowfish", folders: [FOLDER, WORKTREE] });
+    await set({ action: "create", slug: "nightstash", name: "NightStash", folders: ["/Users/jane.doe/code/nightstash"] });
+    const linked = await remember(host, {
+      body: "Glowfish ships on Fridays only.",
+      scope: "project",
+      scopeRef: "glowfish",
+      shelf: "LIF/HOM",
+    });
+    expect(linked.memory).toMatchObject({ scope: "project", scopeRef: "glowfish" });
+
+    const result = await set({ action: "delete", slug: "glowfish", confirmedByUser: true });
+    expect(result.changed).toBe(true);
+    expect(result.deleted).toEqual({
+      slug: "glowfish",
+      name: "Glowfish",
+      folders: [FOLDER, WORKTREE].sort(),
+      unlinked: 1,
+      unlinkedCalls: [linked.memory.call],
+      shelf: { name: "WRK/GLO", removed: true, kept: null },
+      tag: { name: "glowfish", removed: true, kept: null },
+    });
+
+    expect(await host.db.project.count({ where: { slug: "glowfish" } })).toBe(0);
+    expect(await host.db.shelf.count({ where: { code: "GLO" } })).toBe(0);
+    expect(await host.db.tag.count({ where: { slug: "glowfish" } })).toBe(0);
+    expect(host.localPaths).toEqual([{ project: "nightstash", path: "/Users/jane.doe/code/nightstash" }]);
+
+    // The memory stays, global now, with one more version for the change.
+    const kept = await host.db.memory.findUniqueOrThrow({ where: { id: linked.memory.id } });
+    expect(kept).toMatchObject({ scope: "global", scopeRef: null, state: "active" });
+    const history = await versions(host, linked.memory.id);
+    expect(history.map((version) => version.operation)).toEqual(["create", "update"]);
+    expect(history.at(-1)?.content).toMatchObject({ scope: "global", scopeRef: null });
+
+    // Audited like any write, by call number, with no path in the line.
+    const line = host.audit.filter((entry) => entry.tool === "memory.set_projects").at(-1);
+    expect(line?.ids?.calls).toEqual([linked.memory.call]);
+    expect(JSON.stringify(host.audit)).not.toContain("jane.doe");
+
+    await expect(set({ action: "delete", slug: "glowfish", confirmedByUser: true })).rejects.toMatchObject({ code: "not_found" });
+  });
+
+  it("keeps a shelf or tag that holds something, or was not made for the project", async () => {
+    await set({ action: "create", slug: "glowfish", name: "Glowfish" });
+    await remember(host, { body: "The Glowfish logo is teal. #glowfish", shelf: "WRK/GLO" });
+    await set({ action: "create", slug: "clients", name: "Client work", shelf: "WRK/CLI", tag: "#Fish" });
+
+    const busy = await set({ action: "delete", slug: "glowfish", confirmedByUser: true });
+    expect(busy.deleted).toMatchObject({
+      unlinked: 0,
+      shelf: { name: "WRK/GLO", removed: false, kept: "it holds 1 entry" },
+      tag: { name: "glowfish", removed: false, kept: "it is on 1 memory" },
+    });
+    expect(await host.db.shelf.count({ where: { code: "GLO" } })).toBe(1);
+
+    const borrowed = await set({ action: "delete", slug: "clients", confirmedByUser: true });
+    expect(borrowed.deleted?.shelf).toMatchObject({ name: "WRK/CLI", removed: false });
+    expect(borrowed.deleted?.shelf?.kept).toContain("not made for this project");
+    expect(borrowed.deleted?.tag).toMatchObject({ name: "fish", removed: false, kept: "it was not made for this project" });
+    expect(await host.db.shelf.count({ where: { code: "CLI" } })).toBe(1);
+    expect(await host.db.tag.count({ where: { slug: "fish" } })).toBe(1);
+  });
+
+  it("refuses a delete without the owner's yes, and writes nothing", async () => {
+    await set({ action: "create", slug: "glowfish", name: "Glowfish", folders: [FOLDER] });
+    for (const flag of [{}, { confirmedByUser: false }, { confirmedByUser: "true" }]) {
+      await expect(set({ action: "delete", slug: "glowfish", ...flag })).rejects.toMatchObject({ code: "invalid_input" });
+    }
+    expect(await host.db.project.count({ where: { slug: "glowfish" } })).toBe(1);
+    expect(host.localPaths).toHaveLength(1);
   });
 
   it("refuses while incognito is on", async () => {

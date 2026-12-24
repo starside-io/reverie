@@ -28,12 +28,21 @@ import {
 } from "./updates.js";
 import { REVERIE_VERSION } from "./version.js";
 import { parseDreamPatch, readDreamSettings, writeDreamSettings } from "./dream/settings.js";
+import {
+  claimProjectDream,
+  claudeProjectsDir,
+  pendingProjectSessions,
+  providerProblem,
+  readProjectDream,
+  setProjectDreamPid,
+} from "./dream/project.js";
 
 /**
  * The HTTP surface: /rpc for the module, and /host for the things that belong
  * to the host rather than to the memory module: the review queue, the audit
  * log, the event feed, the config, the opt-in update check, the opt-in auto
- * dream settings and the desktop app install. Lifted from Fellowship's server.ts,
+ * dream settings, the Projects screen's delete and dream, and the desktop
+ * app install. Lifted from Fellowship's server.ts,
  * without the media route, the avatar preview and the drafter routes, which
  * Reverie does not have. The built UI is served from disk when there is one
  * (uiDir, or REVERIE_UI_DIR), and every other path falls back to its
@@ -62,6 +71,25 @@ export const NO_UI_TEXT =
 /** Where the built UI is, when no option says. */
 export const UI_DIR_ENV = "REVERIE_UI_DIR";
 
+/**
+ * Starts `reverie dream <args>` detached, with REVERIE_DREAMING set, and
+ * answers its pid. The binary owns the launcher (apps/reverie), so a host
+ * made without one cannot start a project dream and says so.
+ */
+export type ProjectDreamLauncher = (args: string[]) => number | null | undefined;
+
+export interface ProjectDreamOptions {
+  launch?: ProjectDreamLauncher;
+  /** Where claude is looked for and Claude Code's folder is read from. Defaults to process.env. */
+  env?: NodeJS.ProcessEnv;
+  /** Claude Code's projects folder. Defaults to claudeProjectsDir(env). */
+  projectsDir?: string;
+  /** For a test: where claude is, or null for none. */
+  claudePath?: string | null;
+  /** For a test: whether a pid is alive. */
+  alive?: (pid: number) => boolean;
+}
+
 export interface AppOptions {
   /** The built UI. Omitted, or missing on disk, serves NO_UI_TEXT on `/` instead. */
   uiDir?: string;
@@ -71,6 +99,8 @@ export interface AppOptions {
     claudePath?: string | null;
     app?: Omit<AppInstallSeams, "fetch">;
   };
+  /** The project dream: how its process is started, and seams for a test. */
+  projectDream?: ProjectDreamOptions;
 }
 
 const EXPECTED_JSON = "Expected a JSON request with content-type application/json.";
@@ -256,6 +286,95 @@ export function createApp(host: MiniHost, options: AppOptions = {}): Hono {
   });
 
   /**
+   * The Projects screen's own writes: deleting a project, and dreaming its
+   * past sessions. JSON posts only, as the update routes are. Delete runs
+   * memory.set_projects through the registry, so it is validated and
+   * audited like any call; the owner clicking Delete is the yes
+   * confirmedByUser stands for.
+   */
+  const projectDream = options.projectDream ?? {};
+  const dreamEnv = projectDream.env ?? process.env;
+  const projectsDir = () => projectDream.projectsDir ?? claudeProjectsDir(dreamEnv);
+  const dreamState = () => readProjectDream(host.store, new Date(), projectDream.alive);
+  const projectExists = async (slug: string) =>
+    (await host.silo.project.findUnique({ where: { slug }, select: { slug: true } })) !== null;
+
+  hostRoutes.post("/projects/:slug/delete", async (context) => {
+    if (!isJson(context.req.header("content-type"))) return context.json({ ok: false, error: { code: "invalid_input", message: EXPECTED_JSON } }, 415);
+    const slug = context.req.param("slug");
+    const state = dreamState();
+    if (state.active && state.run?.project === slug) {
+      return context.json(
+        { ok: false, error: { code: "conflict", message: "A dream is running over this project's sessions. Delete it once that is done." } },
+        409,
+      );
+    }
+    try {
+      const result = (await host.api.invoke("memory.set_projects", { action: "delete", slug, confirmedByUser: true })) as {
+        deleted: unknown;
+      };
+      return context.json({ ok: true, deleted: result.deleted });
+    } catch (error) {
+      if (error instanceof coreTools.ToolError) {
+        const status = error.code === "not_found" ? 404 : error.code === "invalid_input" ? 400 : 409;
+        return context.json({ ok: false, error: { code: error.code, message: error.message } }, status);
+      }
+      return context.json({ ok: false, error: { code: "failed", message: error instanceof Error ? error.message : String(error) } }, 500);
+    }
+  });
+
+  /** The project dream under way, or the last one, for the UI to poll. */
+  hostRoutes.get("/dream/project", (context) => context.json(dreamState()));
+
+  /** What a project dream would do: the provider, whether it can run, and how many sessions it would read. */
+  hostRoutes.get("/projects/:slug/dream", async (context) => {
+    const slug = context.req.param("slug");
+    if (!(await projectExists(slug))) return context.json({ error: `No project ${slug}.` }, 404);
+    const settings = readDreamSettings(host.store);
+    const sessions = await pendingProjectSessions(host, slug, projectsDir());
+    return context.json({
+      project: slug,
+      provider: settings.provider,
+      ollamaModel: settings.ollamaModel,
+      problem: providerProblem(host, settings, dreamEnv, projectDream.claudePath),
+      sessions: sessions.length,
+      ...dreamState(),
+    });
+  });
+
+  hostRoutes.post("/projects/:slug/dream", async (context) => {
+    if (!isJson(context.req.header("content-type"))) return context.json({ error: EXPECTED_JSON }, 415);
+    const slug = context.req.param("slug");
+    if (!(await projectExists(slug))) return context.json({ error: `No project ${slug}.` }, 404);
+    const settings = readDreamSettings(host.store);
+    const problem = providerProblem(host, settings, dreamEnv, projectDream.claudePath);
+    if (problem !== null) return context.json({ error: problem }, 400);
+    if (!projectDream.launch) {
+      return context.json({ error: "This host cannot start a dream in the background. Run reverie dream --project from a terminal." }, 503);
+    }
+    const sessions = await pendingProjectSessions(host, slug, projectsDir());
+    if (sessions.length === 0) return context.json({ started: false, sessions: 0, ...dreamState() });
+
+    const claim = claimProjectDream(
+      host.store,
+      { project: slug, pid: null, provider: settings.provider, total: sessions.length, startedAt: new Date().toISOString() },
+      projectDream.alive ? { alive: projectDream.alive } : {},
+    );
+    if (!claim.claimed) {
+      return context.json({ error: `A dream is already running for ${claim.holder.project}. One runs at a time.`, ...dreamState() }, 409);
+    }
+    let pid: number | null = null;
+    try {
+      pid = projectDream.launch(["--project", slug]) ?? null;
+    } catch {
+      pid = null;
+    }
+    setProjectDreamPid(host.store, slug, pid);
+    if (pid === null) return context.json({ error: "The dream process could not be started.", ...dreamState() }, 500);
+    return context.json({ started: true, sessions: sessions.length, ...dreamState() }, 202);
+  });
+
+  /**
    * Reverie.app, installed on request: the build attached to the release
    * that matches this host's own version.
    */
@@ -347,6 +466,8 @@ export interface ServeOptions extends MiniHostOptions {
   port?: number;
   /** The built UI. Defaults to REVERIE_UI_DIR; with neither, `/` says the UI is not built. */
   uiDir?: string;
+  /** Starts a project dream's process. Without one, the Projects screen cannot dream. */
+  launchDream?: ProjectDreamLauncher;
 }
 
 export interface RunningHost {
@@ -379,7 +500,10 @@ export async function serveMiniHost(options: ServeOptions = {}): Promise<Running
     throw error;
   }
   const uiDir = options.uiDir ?? env[UI_DIR_ENV]?.trim();
-  const app = createApp(host, uiDir ? { uiDir } : {});
+  const app = createApp(host, {
+    ...(uiDir ? { uiDir } : {}),
+    projectDream: { env, ...(options.launchDream ? { launch: options.launchDream } : {}) },
+  });
   const port = resolvePort(env, options.port);
 
   // The port is only known once the socket is bound, which matters when it

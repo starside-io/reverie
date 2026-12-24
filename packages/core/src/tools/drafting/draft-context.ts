@@ -21,6 +21,7 @@ import {
   type ReadySession,
   type TranscriptStatus,
 } from "../shared/extraction.js";
+import { checkSessionDate } from "../shared/drafting-propose.js";
 import { readOwnerLine } from "../shared/host-values.js";
 import { resolveProject } from "../shared/project.js";
 
@@ -68,6 +69,7 @@ export const tool = defineTool({
     "Material, rules and JSON schema for one drafting job. extract: the turns or file text given as material, the session date, the shelf list with descriptions, the tag list with counts, and the discipline rules. extract with no material and no session lists the finished sessions waiting for extraction; extract with session (one of those ids) hands over that session's notes and its transcript turns, a page at a time with a continuation, or the notes alone when no transcript can be read, saying so. reconcile: one candidate beside its nearest neighbours. consolidate: a stretch of memories with duplicate, contradiction and stale hints. core: the candidates for the core block, its token cap and the owner line as it stands. Writes nothing. Answer with JSON that fits the schema, then call memory.propose_draft with the returned target as is.",
   input: draftTargetSchema,
   async handler(ctx, input): Promise<DraftContextResult | ReadySessionsResult | SessionContextResult> {
+    checkSessionDate(ctx, input as { sessionDate?: string });
     if (input.job === "extract" && !input.material) {
       if (input.session === undefined) {
         if (input.cursor !== undefined) {

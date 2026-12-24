@@ -17,8 +17,10 @@
  * The other calls that leave /rpc are the host's own, not the module's: the
  * opt-in plugin update check (/host/updates), the opt-in auto dream
  * settings (/host/dream) and the desktop app (/host/app), behind the
- * Settings screen and the rail line. Lifted from
- * Fellowship's client.ts. Their writes are JSON posts, as /rpc is.
+ * Settings screen and the rail line, and the Projects screen's delete and
+ * dream (/host/projects). Lifted from Fellowship's client.ts. Their writes
+ * are JSON posts, as /rpc is. Delete runs memory.set_projects through the
+ * same registry, with confirmedByUser set by the owner's click.
  */
 
 export type ToolErrorCode =
@@ -253,4 +255,81 @@ export const dream = {
     }
     return answer.body;
   },
+};
+
+/** What became of a deleted project's shelf or tag. Mirrors HomeOutcome in core's projects.ts. */
+export interface HomeOutcome {
+  name: string;
+  removed: boolean;
+  kept: string | null;
+}
+
+/** Mirrors ProjectDeleted in core's set-projects.ts. */
+export interface ProjectDeleted {
+  slug: string;
+  name: string;
+  folders: string[] | null;
+  unlinked: number;
+  unlinkedCalls: string[];
+  shelf: HomeOutcome | null;
+  tag: HomeOutcome | null;
+}
+
+/** A project dream under way, or the last one. Mirrors ProjectDreamRun in mini-host's dream/project.ts. */
+export interface ProjectDreamRun {
+  project: string;
+  pid: number | null;
+  provider: DreamProvider;
+  total: number;
+  done: number;
+  queued: number;
+  startedAt: string;
+  finishedAt: string | null;
+  error: string | null;
+}
+
+export interface ProjectDreamState {
+  run: ProjectDreamRun | null;
+  active: boolean;
+}
+
+/** What a project dream would do, before the owner says yes. */
+export interface ProjectDreamPreview extends ProjectDreamState {
+  project: string;
+  provider: DreamProvider;
+  ollamaModel: string | null;
+  /** Why the provider cannot run, or null. */
+  problem: string | null;
+  /** Sessions not dreamed yet, that a run would read. */
+  sessions: number;
+}
+
+function hostError(body: unknown, status: number): string {
+  const error = (body as { error?: unknown } | null)?.error;
+  if (typeof error === "string") return error;
+  const message = (error as { message?: unknown } | undefined)?.message;
+  return typeof message === "string" ? message : `The host answered ${status}`;
+}
+
+export const projects = {
+  /** Deletes one project. The answer says what went and what stayed. */
+  async remove(slug: string): Promise<ProjectDeleted> {
+    const answer = await hostPost<{ ok?: boolean; deleted?: ProjectDeleted }>(`/host/projects/${encodeURIComponent(slug)}/delete`, {});
+    if (answer.status !== 200 || !answer.body?.deleted) throw new Error(hostError(answer.body, answer.status));
+    return answer.body.deleted;
+  },
+
+  dreamPreview: (slug: string) => hostGet<ProjectDreamPreview>(`/host/projects/${encodeURIComponent(slug)}/dream`),
+
+  /** Starts a project dream in the background. The host's refusal comes back as the error's message. */
+  async dream(slug: string): Promise<ProjectDreamState & { started: boolean; sessions: number }> {
+    const answer = await hostPost<ProjectDreamState & { started: boolean; sessions: number }>(
+      `/host/projects/${encodeURIComponent(slug)}/dream`,
+      {},
+    );
+    if (!answer.body || (answer.status !== 200 && answer.status !== 202)) throw new Error(hostError(answer.body, answer.status));
+    return answer.body;
+  },
+
+  dreamState: () => hostGet<ProjectDreamState>("/host/dream/project"),
 };
