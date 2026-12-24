@@ -58,6 +58,15 @@ import { readDreamSettings, type DreamSettings } from "./settings.js";
  * REVERIE_DREAMING=1, the hook's mechanism), and the UI reads the value.
  * A session that fails is counted in the run, with the last reason in words,
  * so the Projects card can say why after the run ends.
+ *
+ * Dream all is the same run over every registered project that is not
+ * archived (`reverie dream --all`), in the same slot: the value says
+ * `kind: "all"`, `project` is the project being read, and the totals are
+ * across every project. It goes project by project, the project whose
+ * oldest pending session is oldest first, and within a project oldest
+ * session first. The ledger decides what is pending, so running it again
+ * later reads only what is new or failed since. A project deleted before
+ * the run reaches it is skipped.
  */
 
 /** The host.db value that holds the project dream under way, or the last one. */
@@ -90,8 +99,16 @@ export interface ProjectSession {
   startedAt: string;
 }
 
+/** A dream of one project, or Dream all over every project. */
+export type ProjectDreamKind = "project" | "all";
+
 export interface ProjectDreamRun {
+  /** "all" for Dream all. Older values leave it out: a project dream. */
+  kind: ProjectDreamKind;
+  /** The project dreamed, or for Dream all the one being read (the last one, once it ends). */
   project: string;
+  /** How many projects the run covers: 1 for a project dream, those with pending sessions for Dream all. */
+  projects: number;
   /** The process doing it, once known. */
   pid: number | null;
   provider: DreamSettings["provider"];
@@ -322,8 +339,11 @@ function runOf(value: unknown): ProjectDreamRun | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const run = value as Partial<ProjectDreamRun>;
   if (typeof run.project !== "string" || typeof run.startedAt !== "string") return null;
+  const kind: ProjectDreamKind = run.kind === "all" ? "all" : "project";
   return {
+    kind,
     project: run.project,
+    projects: typeof run.projects === "number" ? run.projects : kind === "all" ? 0 : 1,
     pid: typeof run.pid === "number" && Number.isInteger(run.pid) && run.pid > 0 ? run.pid : null,
     provider: run.provider === "ollama" ? "ollama" : "claude-cli",
     total: typeof run.total === "number" ? run.total : 0,
@@ -356,35 +376,69 @@ function patchRun(store: HostStore, patch: Partial<ProjectDreamRun>): void {
   });
 }
 
+/** True when the stored run is the one named: Dream all, or a dream of that project. */
+function sameRun(run: ProjectDreamRun, kind: ProjectDreamKind, project: string): boolean {
+  return run.kind === kind && (kind === "all" || run.project === project);
+}
+
+/** Why a new run cannot start while `holder` runs, in words. */
+export function dreamHolderText(holder: ProjectDreamRun): string {
+  return holder.kind === "all"
+    ? "Dream all is running over every project. One dream runs at a time."
+    : `A dream is already running for ${holder.project}. One runs at a time.`;
+}
+
 /**
- * Takes the one run slot for a project, or says who holds it. `pid` is the
- * process that will do the work, when it is known.
+ * Takes the one run slot, for a project or for Dream all, or says who holds
+ * it. `pid` is the process that will do the work, when it is known.
  */
 export function claimProjectDream(
   store: HostStore,
-  run: Omit<ProjectDreamRun, "done" | "queued" | "finishedAt" | "error" | "failed" | "lastFailure">,
+  run: Omit<ProjectDreamRun, "kind" | "projects" | "done" | "queued" | "finishedAt" | "error" | "failed" | "lastFailure"> & {
+    kind?: ProjectDreamKind;
+    projects?: number;
+  },
   options: { now?: Date; alive?: (pid: number) => boolean; self?: number } = {},
 ): { claimed: true } | { claimed: false; holder: ProjectDreamRun } {
   const now = options.now ?? new Date();
+  const kind = run.kind ?? "project";
   let holder: ProjectDreamRun | null = null;
   store.updateValues([PROJECT_DREAM_KEY], (current) => {
     const existing = runOf(current[PROJECT_DREAM_KEY]);
     // A run the host claimed for this very process is this process's to take over.
-    const ours = existing !== null && options.self !== undefined && existing.pid === options.self && existing.project === run.project;
+    const ours = existing !== null && options.self !== undefined && existing.pid === options.self && sameRun(existing, kind, run.project);
     if (!ours && runActive(existing, now, options.alive)) {
       holder = existing;
       return {};
     }
-    return { [PROJECT_DREAM_KEY]: { ...run, done: 0, queued: 0, finishedAt: null, error: null, failed: 0, lastFailure: null } };
+    return {
+      [PROJECT_DREAM_KEY]: {
+        ...run,
+        kind,
+        projects: run.projects ?? 1,
+        done: 0,
+        queued: 0,
+        finishedAt: null,
+        error: null,
+        failed: 0,
+        lastFailure: null,
+      },
+    };
   });
   return holder ? { claimed: false, holder } : { claimed: true };
 }
 
 /** Sets the pid of the process the host started for the run it claimed. */
-export function setProjectDreamPid(store: HostStore, project: string, pid: number | null, error: string | null = null): void {
+export function setProjectDreamPid(
+  store: HostStore,
+  project: string,
+  pid: number | null,
+  error: string | null = null,
+  kind: ProjectDreamKind = "project",
+): void {
   store.updateValues([PROJECT_DREAM_KEY], (current) => {
     const run = runOf(current[PROJECT_DREAM_KEY]);
-    if (!run || run.project !== project || run.finishedAt !== null) return {};
+    if (!run || !sameRun(run, kind, project) || run.finishedAt !== null) return {};
     return {
       [PROJECT_DREAM_KEY]:
         pid === null
@@ -460,7 +514,7 @@ export async function runProjectDream(host: MiniHost, slug: string, deps: Projec
   });
   if (problem !== null) {
     // The host claimed the run for this process: it ends here, and says why.
-    stopClaimedRun(host.store, slug, self, problem, now());
+    stopClaimedRun(host.store, "project", slug, self, problem, now());
     return { ran: false, reason: problem };
   }
 
@@ -470,7 +524,7 @@ export async function runProjectDream(host: MiniHost, slug: string, deps: Projec
     { now: now(), self, ...(deps.alive ? { alive: deps.alive } : {}) },
   );
   if (!claim.claimed) {
-    return { ran: false, reason: `A dream is already running for ${claim.holder.project}. One runs at a time.` };
+    return { ran: false, reason: dreamHolderText(claim.holder) };
   }
 
   const outcomes: DreamOutcome[] = [];
@@ -510,10 +564,10 @@ export async function runProjectDream(host: MiniHost, slug: string, deps: Projec
 }
 
 /** Ends the run the host claimed for this process, before any session, saying why. */
-function stopClaimedRun(store: HostStore, project: string, pid: number, error: string, at: Date): void {
+function stopClaimedRun(store: HostStore, kind: ProjectDreamKind, project: string, pid: number, error: string, at: Date): void {
   store.updateValues([PROJECT_DREAM_KEY], (current) => {
     const run = runOf(current[PROJECT_DREAM_KEY]);
-    if (!run || run.project !== project || (run.pid !== null && run.pid !== pid) || run.finishedAt !== null) return {};
+    if (!run || !sameRun(run, kind, project) || (run.pid !== null && run.pid !== pid) || run.finishedAt !== null) return {};
     return { [PROJECT_DREAM_KEY]: { ...run, finishedAt: at.toISOString(), error } };
   });
 }
@@ -523,7 +577,7 @@ async function dreamProjectSession(
   session: ProjectSession,
   folders: string[],
   settings: DreamSettings,
-  deps: ProjectDreamDeps,
+  deps: DreamDeps,
 ): Promise<DreamOutcome> {
   const id = session.sessionId;
   const at = () => deps.now?.() ?? new Date();
@@ -549,4 +603,128 @@ async function dreamProjectSession(
   if (marked) await coreTools.shared.clearReadyForExtraction(host.ports, id);
   recordDream(host.store, id, outcome.outcome, at(), { reason: outcome.reason ?? null, via: "project" });
   return outcome;
+}
+
+/** One project's share of Dream all: its sessions not dreamed yet, oldest first. */
+export interface AllDreamProject {
+  slug: string;
+  name: string;
+  sessions: ProjectSession[];
+}
+
+/**
+ * What Dream all would read: every registered project that is not archived
+ * and has sessions not dreamed yet, the project whose oldest pending session
+ * is oldest first, each project's sessions oldest first.
+ */
+export async function pendingAllSessions(host: MiniHost, projectsDir: string): Promise<AllDreamProject[]> {
+  const projects = await host.silo.project.findMany({ where: { archived: false }, select: { slug: true, name: true }, orderBy: { slug: "asc" } });
+  const ledger = readDreamLedger(host.store);
+  const localPaths = host.store.listLocalPaths();
+  const exclude = dreamRunIds(host.store);
+  const plan: AllDreamProject[] = [];
+  for (const project of projects) {
+    const sessions = (await findProjectSessions(project.slug, localPaths, projectsDir, { exclude })).filter(
+      (session) => !settledInLedger(ledger, session.sessionId),
+    );
+    if (sessions.length > 0) plan.push({ slug: project.slug, name: project.name, sessions });
+  }
+  plan.sort((a, b) => a.sessions[0]!.startedAt.localeCompare(b.sessions[0]!.startedAt) || a.slug.localeCompare(b.slug));
+  return plan;
+}
+
+export interface AllDreamDeps extends Omit<ProjectDreamDeps, "onSession"> {
+  /** Called after each session, for the CLI's lines. `index` counts across every project. */
+  onSession?: (outcome: DreamOutcome, index: number, total: number, project: string) => void;
+}
+
+export type AllDreamResult =
+  | {
+      ran: true;
+      total: number;
+      projects: number;
+      outcomes: DreamOutcome[];
+      queued: number;
+      failed: number;
+      lastFailure: string | null;
+      /** Why it stopped before the end, when it did. */
+      stopped: string | null;
+    }
+  | { ran: false; reason: string };
+
+/**
+ * Dream all, in the process the host started (or run by hand). The same
+ * checks and the same per session work as a project dream, over every
+ * project pendingAllSessions finds, one session at a time. A project gone
+ * by the time the run reaches it is skipped, and its sessions leave the
+ * total. A sign-in failure stops the whole run, as it stops a project dream.
+ */
+export async function runAllDream(host: MiniHost, deps: AllDreamDeps = {}): Promise<AllDreamResult> {
+  const env = deps.env ?? process.env;
+  const now = () => deps.now?.() ?? new Date();
+  const self = deps.pid ?? process.pid;
+
+  const settings = readDreamSettings(host.store);
+  const problem = await providerProblem(host, settings, env, {
+    ...(deps.claudePath === undefined ? {} : { claudePath: deps.claudePath }),
+    ...(deps.claudeSignedIn ? { signedIn: deps.claudeSignedIn } : {}),
+  });
+  if (problem !== null) {
+    stopClaimedRun(host.store, "all", "", self, problem, now());
+    return { ran: false, reason: problem };
+  }
+
+  const plan = await pendingAllSessions(host, deps.projectsDir ?? claudeProjectsDir(env));
+  let total = plan.reduce((sum, entry) => sum + entry.sessions.length, 0);
+  let projects = plan.length;
+  const claim = claimProjectDream(
+    host.store,
+    { kind: "all", project: plan[0]?.slug ?? "", projects, pid: self, provider: settings.provider, total, startedAt: now().toISOString() },
+    { now: now(), self, ...(deps.alive ? { alive: deps.alive } : {}) },
+  );
+  if (!claim.claimed) return { ran: false, reason: dreamHolderText(claim.holder) };
+
+  const outcomes: DreamOutcome[] = [];
+  let queued = 0;
+  let failed = 0;
+  let lastFailure: string | null = null;
+  let done = 0;
+  let stopped: string | null = null;
+  try {
+    for (const entry of plan) {
+      const exists = await host.silo.project.findUnique({ where: { slug: entry.slug }, select: { slug: true } });
+      if (!exists) {
+        // Deleted since the run began: its sessions are no longer part of it.
+        total -= entry.sessions.length;
+        projects -= 1;
+        patchRun(host.store, { total, projects });
+        continue;
+      }
+      patchRun(host.store, { project: entry.slug });
+      const folders = host.store.listLocalPaths(entry.slug).map((path) => path.path);
+      for (const session of entry.sessions) {
+        const outcome = await dreamProjectSession(host, session, folders, settings, deps);
+        outcomes.push(outcome);
+        queued += outcome.queued ?? 0;
+        if (isDreamFailure(outcome.outcome)) {
+          failed += 1;
+          lastFailure = outcome.reason ?? outcomeReason(outcome.outcome);
+        }
+        done += 1;
+        patchRun(host.store, { done, queued, failed, lastFailure });
+        deps.onSession?.(outcome, done - 1, total, entry.slug);
+        // Signed out: every other session would fail the same way. They stay to dream once it is signed in.
+        if (outcome.reason === CLAUDE_SIGNED_OUT) {
+          stopped = CLAUDE_SIGNED_OUT;
+          break;
+        }
+      }
+      if (stopped) break;
+    }
+    patchRun(host.store, { finishedAt: now().toISOString(), ...(stopped ? { error: stopped } : {}) });
+  } catch (error) {
+    patchRun(host.store, { finishedAt: now().toISOString(), error: error instanceof Error ? error.message : String(error) });
+    throw error;
+  }
+  return { ran: true, total, projects, outcomes, queued, failed, lastFailure, stopped };
 }

@@ -58,6 +58,8 @@ interface FakeOptions {
   runs?: unknown[];
   /** What GET /host/dream says of the most recent auto dream failure. */
   lastAutoFailure?: unknown;
+  /** What GET /host/dream/all answers, past the defaults. */
+  allPreview?: Record<string, unknown>;
 }
 
 function fakeHost(options: FakeOptions = {}) {
@@ -82,6 +84,13 @@ function fakeHost(options: FakeOptions = {}) {
         return json(settings);
       }
       if (url === "/host/dream/project") return json(runs.length > 1 ? runs.shift() : runs[0]);
+      if (url === "/host/dream/all" && method === "GET") {
+        return json({ provider: "claude-cli", ollamaModel: null, problem: null, projects: 38, sessions: 120, run: null, active: false, ...options.allPreview });
+      }
+      if (url === "/host/dream/all" && method === "POST") {
+        const run = { kind: "all", project: "elmwood-garden", projects: 38, pid: 52, provider: "claude-cli", total: 120, done: 0, queued: 0, startedAt: "2026-12-24T11:00:00.000Z", finishedAt: null, error: null };
+        return json({ started: true, sessions: 120, projects: 38, run, active: true }, 202);
+      }
       const projectRoute = /^\/host\/projects\/([^/]+)\/(dream|delete)$/.exec(url);
       if (projectRoute) {
         const slug = decodeURIComponent(projectRoute[1]!);
@@ -342,6 +351,122 @@ describe("dreaming a project", () => {
     await within(dialog).findByText("Refused: the endpoint must be on this machine.");
     expect(within(dialog).getByText(/The transcripts are read by Ollama \(llama3\.2\), on this machine\./)).toBeTruthy();
     expect((within(dialog).getByRole("button", { name: "Dream Elmwood Garden" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe("Dream all", () => {
+  const SIGNED_OUT = "The claude command is not signed in, so the Claude CLI provider cannot run. Run claude auth login in a terminal, then try again.";
+  const allRun = (extra: Record<string, unknown>) => ({
+    kind: "all",
+    project: "maple-street",
+    projects: 38,
+    pid: 52,
+    provider: "claude-cli",
+    total: 120,
+    done: 13,
+    queued: 0,
+    startedAt: "2026-12-24T11:00:00.000Z",
+    finishedAt: null,
+    error: null,
+    failed: 0,
+    lastFailure: null,
+    ...extra,
+  });
+
+  it("asks first from the header, with the warning, the provider, the projects and the sessions, then starts and shows progress", async () => {
+    const calls = fakeHost({
+      projects: [GARDEN, MAPLE],
+      runs: [
+        { run: null, active: false },
+        { run: allRun({}), active: true },
+        { run: allRun({ done: 120, queued: 7, finishedAt: "2026-12-24T12:00:00.000Z", failed: 2, lastFailure: "Ollama answered 404." }), active: false },
+      ],
+    });
+    render(<Projects />);
+    fireEvent.click(await screen.findByRole("button", { name: "Dream all" }));
+
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Dream all projects?")).toBeTruthy();
+    await within(dialog).findByText(/120 sessions across 38 projects will be read, project by project, each project's oldest first, one at a time\./);
+    const warning = within(dialog).getByText(/^Activating might send data to models\./);
+    expect(warning.className).toContain("text-warning");
+    expect(warning.textContent).toContain("Claude CLI, which sends the transcripts to Anthropic");
+    expect(
+      within(dialog).getByText("Sessions read before are not read again, so running it later picks up only the ones that are new or failed since."),
+    ).toBeTruthy();
+    expect(calls.filter((call) => call.method === "POST" && call.url === "/host/dream/all")).toEqual([]);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Dream all projects" }));
+    await screen.findByText("Dreaming Elmwood Garden, 1 of 120 sessions across 38 projects.");
+    expect(calls.filter((call) => call.method === "POST" && call.url === "/host/dream/all")).toEqual([{ url: "/host/dream/all", method: "POST", body: {} }]);
+
+    // While it runs: the card it reads says so, and every Dream button waits, saying why.
+    await screen.findByText("Dreaming Maple Street, 14 of 120 sessions across 38 projects.", {}, { timeout: 4000 });
+    expect(screen.getByText("The Dream buttons on the cards wait until it ends: one dream runs at a time.")).toBeTruthy();
+    expect(screen.getAllByText("Dream all is reading this project's sessions now.")).toHaveLength(1);
+    for (const name of ["Dream Elmwood Garden", "Dream Maple Street", "Dream all"]) {
+      const button = screen.getByRole("button", { name }) as HTMLButtonElement;
+      expect(button.disabled).toBe(true);
+      expect(button.title).toBe("Dream all is running over every project. One dream runs at a time.");
+    }
+
+    await screen.findByText("Dream all read 120 sessions across 38 projects: 7 drafts in Review.", {}, { timeout: 4000 });
+    expect(screen.getByText("2 failed: Ollama answered 404.").className).toContain("text-negative");
+    expect(screen.queryByText("Dream all is reading this project's sessions now.")).toBeNull();
+    // The cards keep no outcome of their own for Dream all.
+    expect(screen.getAllByRole("button", { name: "Dismiss" })).toHaveLength(1);
+    expect((screen.getByRole("button", { name: "Dream Maple Street" }) as HTMLButtonElement).disabled).toBe(false);
+  }, 15_000);
+
+  it("keeps a stopped run's outcome under the header, with why, until it is dismissed", async () => {
+    fakeHost({
+      projects: [GARDEN, MAPLE],
+      runs: [{ run: allRun({ done: 14, failed: 1, lastFailure: SIGNED_OUT, error: SIGNED_OUT, finishedAt: "2026-12-24T11:20:00.000Z" }), active: false }],
+    });
+    render(<Projects />);
+    await screen.findByText("Dream all read 14 sessions across 38 projects: 0 drafts in Review. It stopped after 14 of 120.");
+    expect(screen.getByText(`1 failed: ${SIGNED_OUT}`).className).toContain("text-negative");
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    await waitFor(() => expect(screen.queryByText(/Dream all read 14 sessions/)).toBeNull());
+    expect(window.localStorage.getItem(DISMISSED_RUN_KEY)).toBe("2026-12-24T11:00:00.000Z");
+  });
+
+  it("disables the confirm when the claude command is signed out, and says so", async () => {
+    fakeHost({ allPreview: { problem: SIGNED_OUT } });
+    render(<Projects />);
+    fireEvent.click(await screen.findByRole("button", { name: "Dream all" }));
+    const dialog = await screen.findByRole("dialog");
+    expect((await within(dialog).findByText(SIGNED_OUT)).className).toContain("text-negative");
+    expect(within(dialog).getByText(/^Activating might send data to models\./)).toBeTruthy();
+    expect((within(dialog).getByRole("button", { name: "Dream all projects" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("says when nothing is left to dream in any project, and offers no way to start", async () => {
+    fakeHost({ allPreview: { projects: 0, sessions: 0 } });
+    render(<Projects />);
+    fireEvent.click(await screen.findByRole("button", { name: "Dream all" }));
+    const dialog = await screen.findByRole("dialog");
+    await within(dialog).findByText("No session is left to dream in any project: every one was read before, or none is there.");
+    expect((within(dialog).getByRole("button", { name: "Dream all projects" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe("the confirm dialog", () => {
+  it("is roomy: up to 600px wide with a margin in a narrow window, larger body text, taller buttons, and labelled by its title", async () => {
+    fakeHost();
+    render(<Projects />);
+    fireEvent.click(await screen.findByRole("button", { name: "Delete Elmwood Garden" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.className).toContain("sm:max-w-[600px]");
+    expect(dialog.className).toContain("max-w-[calc(100%-2rem)]");
+    expect(dialog.className).toContain("p-6");
+    expect(dialog.className).not.toContain("sm:max-w-sm");
+    expect(within(dialog).getByText(/^Goes: the project/).parentElement!.className).toContain("leading-relaxed");
+    expect(within(dialog).getByRole("button", { name: "Cancel" }).className).toContain("h-9");
+    const title = within(dialog).getByText("Delete Elmwood Garden?");
+    expect(dialog.getAttribute("aria-labelledby")).toBe(title.id);
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 });
 

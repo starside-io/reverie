@@ -4,6 +4,7 @@ import { Trash2 } from "lucide-react";
 import {
   dream,
   projects as projectsHost,
+  type AllDreamPreview,
   type DreamProvider,
   type DreamSettings,
   type ProjectDeleted,
@@ -35,6 +36,12 @@ import { Button } from "@/ui/button";
  * read, what went to Review and what failed and why, until the next run or
  * until the owner dismisses it. Says whether auto dream is
  * on, and how many finished sessions wait for extraction across the library.
+ *
+ * Dream all, in the header, is the same run over every project that is not
+ * archived, in the same one slot: its confirm says how many projects and
+ * sessions, its progress and its outcome are plain text under the header,
+ * the card of the project it is reading says so, and the cards' own Dream
+ * buttons wait until it ends.
  */
 
 /** How often a running project dream is asked how far it got. */
@@ -72,6 +79,7 @@ export function Projects() {
   const [starting, setStarting] = useState(false);
   const [dreamState, setDreamState] = useState<ProjectDreamState | null>(null);
   const [dismissed, setDismissed] = useState<string | null>(readDismissed);
+  const [toDreamAll, setToDreamAll] = useState<{ preview: AllDreamPreview | null; error: string | null } | null>(null);
 
   function dismissRun(run: ProjectDreamRun) {
     setDismissed(run.startedAt);
@@ -180,14 +188,66 @@ export function Projects() {
     }
   }
 
+  async function askDreamAll() {
+    setToDreamAll({ preview: null, error: null });
+    try {
+      setToDreamAll({ preview: await projectsHost.dreamAllPreview(), error: null });
+    } catch (caught) {
+      setToDreamAll({ preview: null, error: caught instanceof Error ? caught.message : String(caught) });
+    }
+  }
+
+  async function confirmDreamAll() {
+    if (!toDreamAll) return;
+    setStarting(true);
+    try {
+      const answer = await projectsHost.dreamAll();
+      setDreamState({ run: answer.run, active: answer.active });
+      setToDreamAll(null);
+    } catch (caught) {
+      setToDreamAll({ ...toDreamAll, error: caught instanceof Error ? caught.message : String(caught) });
+    } finally {
+      setStarting(false);
+    }
+  }
+
   const running = dreamState?.active ? (dreamState.run?.project ?? null) : null;
+  const allRun = dreamState?.run?.kind === "all" ? dreamState.run : null;
+  const allActive = allRun !== null && (dreamState?.active ?? false);
+  const projectRun = dreamState?.run && dreamState.run.kind !== "all" ? dreamState.run : null;
+  const nameOf = (slug: string) => list.find((project) => project.slug === slug)?.name ?? slug;
+  const busyReason = dreamState?.active && dreamState.run ? holderText(dreamState.run) : null;
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="Projects"
         description="The projects Reverie knows, with the shelf and tag each one files under and the folders that hold it on this machine. Add or change them with /reverie:setup in Claude Code."
+        action={
+          list.length > 0 ? (
+            <Button variant="outline" disabled={running !== null} title={busyReason ?? "Dream every project"} onClick={() => void askDreamAll()}>
+              <DreamIcon />
+              Dream all
+            </Button>
+          ) : undefined
+        }
       />
+
+      {allRun && (allActive || allRun.startedAt !== dismissed) ? (
+        <div className="space-y-1 text-sm" role="status">
+          <p className={allActive ? "text-foreground" : "text-muted-foreground"}>{allRunText(allRun, allActive, nameOf(allRun.project))}</p>
+          {allActive ? (
+            <p className="text-muted-foreground">The Dream buttons on the cards wait until it ends: one dream runs at a time.</p>
+          ) : (
+            <>
+              {failureText(allRun) ? <p className="text-negative">{failureText(allRun)}</p> : null}
+              <Button variant="ghost" size="sm" className="-ml-2" onClick={() => dismissRun(allRun)}>
+                Dismiss
+              </Button>
+            </>
+          )}
+        </div>
+      ) : null}
 
       <div className="text-muted-foreground space-y-1 text-sm">
         {auto ? (
@@ -255,12 +315,14 @@ export function Projects() {
                 onDelete={() => askDelete([project])}
                 onDream={() => void askDream(project)}
                 dreamDisabled={running !== null}
+                dreamDisabledReason={busyReason}
                 run={
-                  dreamState?.run?.project === project.slug && (running === project.slug || dreamState.run.startedAt !== dismissed)
-                    ? dreamState.run
+                  projectRun?.project === project.slug && (running === project.slug || projectRun.startedAt !== dismissed)
+                    ? projectRun
                     : null
                 }
-                runActive={running === project.slug}
+                runActive={projectRun !== null && running === project.slug}
+                beingReadByAll={allActive && allRun?.project === project.slug}
                 onDismissRun={() => dreamState?.run && dismissRun(dreamState.run)}
               />
             ))}
@@ -297,11 +359,26 @@ export function Projects() {
         {toDream ? <DreamText name={toDream.project.name} preview={toDream.preview} /> : null}
         {toDream?.error ? <p className="text-negative">{toDream.error}</p> : null}
       </ConfirmDialog>
+
+      <ConfirmDialog
+        open={toDreamAll !== null}
+        onOpenChange={(open) => {
+          if (!open && !starting) setToDreamAll(null);
+        }}
+        title="Dream all projects?"
+        action="Dream all projects"
+        pending={starting}
+        disabled={!dreamCanStart(toDreamAll?.preview ?? null)}
+        onConfirm={() => void confirmDreamAll()}
+      >
+        {toDreamAll ? <DreamAllText preview={toDreamAll.preview} /> : null}
+        {toDreamAll?.error ? <p className="text-negative">{toDreamAll.error}</p> : null}
+      </ConfirmDialog>
     </div>
   );
 }
 
-function dreamCanStart(preview: ProjectDreamPreview | null): boolean {
+function dreamCanStart(preview: { problem: string | null; sessions: number; active: boolean } | null): boolean {
   return preview !== null && preview.problem === null && preview.sessions > 0 && !preview.active;
 }
 
@@ -358,16 +435,25 @@ function DeleteText({ projects }: { projects: ProjectEntry[] }) {
   );
 }
 
+/** Why another dream cannot start while `run` is going, in words. */
+function holderText(run: ProjectDreamRun): string {
+  return run.kind === "all"
+    ? "Dream all is running over every project. One dream runs at a time."
+    : `A dream is already running for ${run.project}. One runs at a time.`;
+}
+
+function providerText(preview: { provider: DreamProvider; ollamaModel: string | null }): string {
+  return preview.provider === "ollama"
+    ? `Ollama${preview.ollamaModel ? ` (${preview.ollamaModel})` : ""}, on this machine`
+    : "Claude CLI, which sends the transcripts to Anthropic, as any Claude Code session does";
+}
+
 function DreamText({ name, preview }: { name: string; preview: ProjectDreamPreview | null }) {
   if (preview === null) return <p>Looking for the sessions of {name} on this machine.</p>;
-  const provider =
-    preview.provider === "ollama"
-      ? `Ollama${preview.ollamaModel ? ` (${preview.ollamaModel})` : ""}, on this machine`
-      : "Claude CLI, which sends the transcripts to Anthropic, as any Claude Code session does";
   return (
     <>
       <p className="text-warning">
-        {DREAM_WARNING_LEAD} The transcripts are read by {provider}.
+        {DREAM_WARNING_LEAD} The transcripts are read by {providerText(preview)}.
       </p>
       <p>
         {preview.sessions === 0
@@ -375,9 +461,27 @@ function DreamText({ name, preview }: { name: string; preview: ProjectDreamPrevi
           : `${plural(preview.sessions, "session", "sessions")} of ${name} will be read, oldest first, one at a time. Sessions with nothing worth keeping are skipped.`}
       </p>
       {preview.problem ? <p className="text-negative">{preview.problem}</p> : null}
-      {preview.active && preview.run ? (
-        <p className="text-negative">A dream is already running for {preview.run.project}. One runs at a time.</p>
-      ) : null}
+      {preview.active && preview.run ? <p className="text-negative">{holderText(preview.run)}</p> : null}
+      <p>Drafts go to Review, and nothing is kept until you say yes there. This works whether auto dream is on or off.</p>
+    </>
+  );
+}
+
+function DreamAllText({ preview }: { preview: AllDreamPreview | null }) {
+  if (preview === null) return <p>Looking for the sessions of every project on this machine.</p>;
+  return (
+    <>
+      <p className="text-warning">
+        {DREAM_WARNING_LEAD} The transcripts are read by {providerText(preview)}.
+      </p>
+      <p>
+        {preview.sessions === 0
+          ? "No session is left to dream in any project: every one was read before, or none is there."
+          : `${plural(preview.sessions, "session", "sessions")} across ${plural(preview.projects, "project", "projects")} will be read, project by project, each project's oldest first, one at a time. Sessions with nothing worth keeping are skipped.`}
+      </p>
+      <p>Sessions read before are not read again, so running it later picks up only the ones that are new or failed since.</p>
+      {preview.problem ? <p className="text-negative">{preview.problem}</p> : null}
+      {preview.active && preview.run ? <p className="text-negative">{holderText(preview.run)}</p> : null}
       <p>Drafts go to Review, and nothing is kept until you say yes there. This works whether auto dream is on or off.</p>
     </>
   );
@@ -419,6 +523,23 @@ function runText(run: ProjectDreamRun, active: boolean): string {
   return why ? `${read} ${why}` : read;
 }
 
+/** Dream all's line under the header: where it is while it runs, what it read once it ends. */
+function allRunText(run: ProjectDreamRun, active: boolean, name: string): string {
+  const projects = run.projects ?? 0;
+  const across = `across ${plural(projects, "project", "projects")}`;
+  if (active) {
+    if (run.total === 0) return "Dream all: finding the sessions of every project.";
+    const at = Math.min(run.done + 1, run.total);
+    return `Dreaming ${name}, ${at} of ${run.total} sessions ${across}.${run.queued > 0 ? ` ${plural(run.queued, "draft", "drafts")} so far, waiting in Review.` : ""}`;
+  }
+  if (run.finishedAt === null) return `The last Dream all stopped after ${run.done} of ${run.total} sessions.`;
+  if (run.done === 0 && run.error) return `Dream all did not run: ${run.error}`;
+  const read = `Dream all read ${plural(run.done, "session", "sessions")} ${across}: ${plural(run.queued, "draft", "drafts")} in Review.`;
+  const why = run.error && run.error !== run.lastFailure ? run.error : null;
+  if (run.done < run.total) return `${read} It stopped after ${run.done} of ${run.total}${why ? `: ${why}` : "."}`;
+  return why ? `${read} ${why}` : read;
+}
+
 /** The failure line of a finished run: how many failed, and why the last one did. Null when none did. */
 function failureText(run: ProjectDreamRun): string | null {
   const failed = run.failed ?? 0;
@@ -436,8 +557,10 @@ function ProjectCard({
   onDelete,
   onDream,
   dreamDisabled,
+  dreamDisabledReason,
   run,
   runActive,
+  beingReadByAll,
   onDismissRun,
 }: {
   project: ProjectEntry;
@@ -449,8 +572,12 @@ function ProjectCard({
   onDelete: () => void;
   onDream: () => void;
   dreamDisabled: boolean;
+  /** Why Dream waits, when it does. */
+  dreamDisabledReason: string | null;
   run: ProjectDreamRun | null;
   runActive: boolean;
+  /** Dream all is reading this project's sessions now. */
+  beingReadByAll: boolean;
   onDismissRun: () => void;
 }) {
   const failure = run && !runActive ? failureText(run) : null;
@@ -475,7 +602,7 @@ function ProjectCard({
             variant="ghost"
             size="icon-sm"
             aria-label={`Dream ${project.name}`}
-            title={`Dream ${project.name}`}
+            title={dreamDisabled && dreamDisabledReason ? dreamDisabledReason : `Dream ${project.name}`}
             disabled={dreamDisabled}
             onClick={onDream}
           >
@@ -535,6 +662,11 @@ function ProjectCard({
             </Button>
           )}
         </div>
+      ) : null}
+      {beingReadByAll ? (
+        <p className="text-foreground mt-3 text-sm" role="status">
+          Dream all is reading this project's sessions now.
+        </p>
       ) : null}
       {current ? <p className="text-muted-foreground mt-3 text-sm">This session works in this project.</p> : null}
       {project.archived ? <p className="text-muted-foreground mt-3 text-sm">This project is archived.</p> : null}

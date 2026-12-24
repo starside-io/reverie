@@ -31,6 +31,8 @@ import { parseDreamPatch, readDreamSettings, writeDreamSettings } from "./dream/
 import {
   claimProjectDream,
   claudeProjectsDir,
+  dreamHolderText,
+  pendingAllSessions,
   pendingProjectSessions,
   providerProblem,
   readProjectDream,
@@ -43,7 +45,7 @@ import { lastAutoDreamFailure, readDreamLedger } from "./dream/run.js";
  * The HTTP surface: /rpc for the module, and /host for the things that belong
  * to the host rather than to the memory module: the review queue, the audit
  * log, the event feed, the config, the opt-in update check, the opt-in auto
- * dream settings, the Projects screen's delete and dream, and the desktop
+ * dream settings, the Projects screen's delete, dream and Dream all, and the desktop
  * app install. Lifted from Fellowship's server.ts,
  * without the media route, the avatar preview and the drafter routes, which
  * Reverie does not have. The built UI is served from disk when there is one
@@ -314,11 +316,13 @@ export function createApp(host: MiniHost, options: AppOptions = {}): Hono {
     if (!isJson(context.req.header("content-type"))) return context.json({ ok: false, error: { code: "invalid_input", message: EXPECTED_JSON } }, 415);
     const slug = context.req.param("slug");
     const state = dreamState();
+    // Dream all moves from project to project: only the one it is reading now is held.
     if (state.active && state.run?.project === slug) {
-      return context.json(
-        { ok: false, error: { code: "conflict", message: "A dream is running over this project's sessions. Delete it once that is done." } },
-        409,
-      );
+      const message =
+        state.run.kind === "all"
+          ? "Dream all is reading this project's sessions now. Delete it once Dream all has moved on or ended."
+          : "A dream is running over this project's sessions. Delete it once that is done.";
+      return context.json({ ok: false, error: { code: "conflict", message } }, 409);
     }
     try {
       const result = (await host.api.invoke("memory.set_projects", { action: "delete", slug, confirmedByUser: true })) as {
@@ -372,7 +376,7 @@ export function createApp(host: MiniHost, options: AppOptions = {}): Hono {
       projectDream.alive ? { alive: projectDream.alive } : {},
     );
     if (!claim.claimed) {
-      return context.json({ error: `A dream is already running for ${claim.holder.project}. One runs at a time.`, ...dreamState() }, 409);
+      return context.json({ error: dreamHolderText(claim.holder), ...dreamState() }, 409);
     }
     let pid: number | null = null;
     try {
@@ -383,6 +387,61 @@ export function createApp(host: MiniHost, options: AppOptions = {}): Hono {
     setProjectDreamPid(host.store, slug, pid);
     if (pid === null) return context.json({ error: "The dream process could not be started.", ...dreamState() }, 500);
     return context.json({ started: true, sessions: sessions.length, ...dreamState() }, 202);
+  });
+
+  /**
+   * Dream all: every registered project that is not archived, in the same
+   * one run slot. The preview says how many projects have sessions not
+   * dreamed yet and how many sessions that is, across them.
+   */
+  hostRoutes.get("/dream/all", async (context) => {
+    const settings = readDreamSettings(host.store);
+    const plan = await pendingAllSessions(host, projectsDir());
+    return context.json({
+      provider: settings.provider,
+      ollamaModel: settings.ollamaModel,
+      problem: await dreamProblem(settings),
+      projects: plan.length,
+      sessions: plan.reduce((sum, entry) => sum + entry.sessions.length, 0),
+      ...dreamState(),
+    });
+  });
+
+  hostRoutes.post("/dream/all", async (context) => {
+    if (!isJson(context.req.header("content-type"))) return context.json({ error: EXPECTED_JSON }, 415);
+    const settings = readDreamSettings(host.store);
+    const problem = await dreamProblem(settings);
+    if (problem !== null) return context.json({ error: problem }, 400);
+    if (!projectDream.launch) {
+      return context.json({ error: "This host cannot start a dream in the background. Run reverie dream --all from a terminal." }, 503);
+    }
+    const plan = await pendingAllSessions(host, projectsDir());
+    const sessions = plan.reduce((sum, entry) => sum + entry.sessions.length, 0);
+    if (sessions === 0) return context.json({ started: false, sessions: 0, projects: 0, ...dreamState() });
+
+    const claim = claimProjectDream(
+      host.store,
+      {
+        kind: "all",
+        project: plan[0]!.slug,
+        projects: plan.length,
+        pid: null,
+        provider: settings.provider,
+        total: sessions,
+        startedAt: new Date().toISOString(),
+      },
+      projectDream.alive ? { alive: projectDream.alive } : {},
+    );
+    if (!claim.claimed) return context.json({ error: dreamHolderText(claim.holder), ...dreamState() }, 409);
+    let pid: number | null = null;
+    try {
+      pid = projectDream.launch(["--all"]) ?? null;
+    } catch {
+      pid = null;
+    }
+    setProjectDreamPid(host.store, "", pid, null, "all");
+    if (pid === null) return context.json({ error: "The dream process could not be started.", ...dreamState() }, 500);
+    return context.json({ started: true, sessions, projects: plan.length, ...dreamState() }, 202);
   });
 
   /**

@@ -19,6 +19,7 @@ import {
   liveHostLock,
   processAlive,
   resolveHostDbPath,
+  runAllDream,
   runAutoDream,
   runProjectDream,
   runStdioServer,
@@ -28,6 +29,7 @@ import {
   UI_DIR_ENV,
   verifySnapshot,
   type ClaudeRunner,
+  type ClaudeSignedIn,
   type MiniHost,
 } from "@reverie/mini-host";
 
@@ -104,6 +106,12 @@ export const USAGE = `reverie <command>
                            one at a time, with the provider set in Settings,
                            whether auto dream is on or off. What the Projects
                            screen starts. Drafts wait in review.
+        [--all]            Dream every registered project that is not
+                           archived the same way, project by project (the
+                           one with the oldest pending session first), each
+                           project's sessions oldest first. Only sessions
+                           new or failed since the last dream are read.
+                           What the Projects screen's Dream all starts.
   eval                     Score recall on the fixture corpus (eval/corpus.json)
                            in a throwaway silo: full text alone, then with each
                            embedder. Scores, not gates. Touches no live file.
@@ -133,8 +141,8 @@ export interface Io {
   err(text: string): void;
   /** All of stdin, for `hook`. Absent reads as empty. */
   stdin?: () => Promise<string>;
-  /** For a test of `dream --project`: where claude is, and what runs it, so no claude starts. */
-  dream?: { claudePath?: string | null; runClaude?: ClaudeRunner };
+  /** For a test of `dream --project` and `dream --all`: where claude is, what runs it and whether it is signed in, so no claude starts. */
+  dream?: { claudePath?: string | null; runClaude?: ClaudeRunner; claudeSignedIn?: ClaudeSignedIn };
 }
 
 export const processIo: Io = {
@@ -246,7 +254,13 @@ export async function run(argv: string[], io: Io = processIo): Promise<number> {
       });
 
     case "dream":
-      return argv.includes("--project") ? projectDream(argv, io) : argv.includes("--auto") ? autoDream(argv, io) : dream(io);
+      return argv.includes("--all")
+        ? allDream(io)
+        : argv.includes("--project")
+          ? projectDream(argv, io)
+          : argv.includes("--auto")
+            ? autoDream(argv, io)
+            : dream(io);
 
     case "eval":
       return evalCommand(argv, io);
@@ -755,6 +769,7 @@ async function projectDream(argv: string[], io: Io): Promise<number> {
       env: io.env,
       ...(io.dream?.claudePath === undefined ? {} : { claudePath: io.dream.claudePath }),
       ...(io.dream?.runClaude ? { runClaude: io.dream.runClaude } : {}),
+      ...(io.dream?.claudeSignedIn ? { claudeSignedIn: io.dream.claudeSignedIn } : {}),
       onSession: (entry, at, total) => {
         io.out(`${at + 1}/${total}  ${entry.session}  ${entry.outcome}${entry.queued ? `, ${entry.queued} queued for review` : ""}${entry.reason ? `: ${entry.reason}` : ""}\n`);
       },
@@ -769,6 +784,43 @@ async function projectDream(argv: string[], io: Io): Promise<number> {
         : `Read ${result.total} ${result.total === 1 ? "session" : "sessions"} of ${slug}: ${result.queued} ${result.queued === 1 ? "draft" : "drafts"} wait in review.\n`,
     );
     if (result.failed > 0) io.out(`${result.failed} failed: ${result.lastFailure ?? "no reason was given."}\n`);
+    return 0;
+  });
+}
+
+/**
+ * Dream all: what the Projects screen's Dream all starts detached, and safe
+ * to run by hand. Every registered project that is not archived, project by
+ * project, each one's sessions not dreamed yet oldest first, one at a time.
+ * One line per session, with its project; the progress and every outcome
+ * are recorded in host.db. A sign-in failure stops the whole run.
+ */
+async function allDream(io: Io): Promise<number> {
+  return withHost(io, async (host) => {
+    const result = await runAllDream(host, {
+      env: io.env,
+      ...(io.dream?.claudePath === undefined ? {} : { claudePath: io.dream.claudePath }),
+      ...(io.dream?.runClaude ? { runClaude: io.dream.runClaude } : {}),
+      ...(io.dream?.claudeSignedIn ? { claudeSignedIn: io.dream.claudeSignedIn } : {}),
+      onSession: (entry, at, total, project) => {
+        io.out(`${at + 1}/${total}  ${project}  ${entry.session}  ${entry.outcome}${entry.queued ? `, ${entry.queued} queued for review` : ""}${entry.reason ? `: ${entry.reason}` : ""}\n`);
+      },
+    });
+    if (!result.ran) {
+      io.err(`${result.reason}\n`);
+      return 1;
+    }
+    if (result.total === 0) {
+      io.out("No session of any project is left to dream.\n");
+      return 0;
+    }
+    const read = result.outcomes.length;
+    io.out(
+      `Read ${read} ${read === 1 ? "session" : "sessions"} across ${result.projects} ${result.projects === 1 ? "project" : "projects"}: ${result.queued} ${result.queued === 1 ? "draft" : "drafts"} wait in review.\n`,
+    );
+    if (result.failed > 0) io.out(`${result.failed} failed: ${result.lastFailure ?? "no reason was given."}\n`);
+    // The reason is the last failure's, said on the line above.
+    if (result.stopped) io.out(`Stopped after ${read} of ${result.total}. The rest wait for the next run.\n`);
     return 0;
   });
 }

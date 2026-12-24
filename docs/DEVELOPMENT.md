@@ -41,7 +41,14 @@ owner:
   of the project's folders or inside one, oldest first, one at a time,
   skipping sessions the `dream.attempted` ledger already settled. One run at
   a time; its progress is the host.db value `dream.project`, behind
-  `GET /host/dream/project`. A drafted memory is dated no later than the day
+  `GET /host/dream/project`. Dream all, in the Projects screen's header, is
+  the same run over every registered project that is not archived
+  (`reverie dream --all`, JSON post to `/host/dream/all`): project by
+  project, the one with the oldest pending session first, each project's
+  sessions oldest first. It takes the same one slot, so it and a project
+  dream never run together; `dream.project` then says `kind: "all"` and
+  names the project being read. Running it again reads only sessions new or
+  failed since. A drafted memory is dated no later than the day
   its quote was said, taken from the transcript's timestamps, for either
   provider.
 

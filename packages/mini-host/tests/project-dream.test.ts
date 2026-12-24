@@ -22,6 +22,7 @@ import {
   readProjectDream,
   recordDream,
   recordDreamRun,
+  runAllDream,
   runProjectDream,
   type ClaudeRunner,
 } from "../src/dream/index.js";
@@ -508,5 +509,247 @@ describe("a dream run's own transcripts", () => {
     ]);
     const app = createApp(host, { projectDream: { projectsDir, claudePath: "/stub/claude", claudeSignedIn: signedIn } });
     expect(await (await app.request("/host/projects/elmwood-garden/dream")).json()).toMatchObject({ sessions: 3 });
+  });
+});
+
+describe("Dream all", () => {
+  const MAPLE = "c3000000-0000-4000-8000-000000000001";
+  const SEED = "b2000000-0000-4000-8000-000000000001";
+  const ELM = ["a1000000-0000-4000-8000-000000000001", "a1000000-0000-4000-8000-000000000002", "a1000000-0000-4000-8000-000000000003"];
+
+  it("previews the projects with sessions not dreamed yet and the sessions across them, leaving archived projects out", async () => {
+    const { host, projectsDir } = await world();
+    recordDream(host.store, ELM[1]!, "drafted");
+    const app = createApp(host, { projectDream: { projectsDir, claudePath: "/stub/claude", claudeSignedIn: signedIn } });
+    expect(await (await app.request("/host/dream/all")).json()).toMatchObject({
+      provider: "claude-cli",
+      problem: null,
+      projects: 3,
+      sessions: 4,
+      run: null,
+      active: false,
+    });
+
+    await host.api.invoke("memory.set_projects", { action: "archive", slug: "seed-cli" });
+    expect(await (await app.request("/host/dream/all")).json()).toMatchObject({ projects: 2, sessions: 3 });
+  });
+
+  it("says the claude command is signed out in the preview, and refuses to start", async () => {
+    const { host, projectsDir } = await world();
+    const launched: string[][] = [];
+    const app = createApp(host, {
+      projectDream: { projectsDir, claudePath: "/stub/claude", claudeSignedIn: async () => false, launch: (args) => (launched.push(args), 8181) },
+    });
+    expect(await (await app.request("/host/dream/all")).json()).toMatchObject({ problem: CLAUDE_SIGNED_OUT, projects: 3, sessions: 5 });
+    const refused = await app.request("/host/dream/all", { ...JSON_POST, body: "{}" });
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toEqual({ error: CLAUDE_SIGNED_OUT });
+    expect(launched).toEqual([]);
+  });
+
+  it("starts one detached run by JSON post, in the one slot a project dream uses too", async () => {
+    const { host, projectsDir } = await world();
+    const launched: string[][] = [];
+    let alive = true;
+    const app = createApp(host, {
+      projectDream: {
+        projectsDir,
+        claudePath: "/stub/claude",
+        claudeSignedIn: signedIn,
+        alive: () => alive,
+        launch: (args) => {
+          launched.push(args);
+          return 9191;
+        },
+      },
+    });
+
+    // A project dream holds the slot: Dream all is refused, saying who holds it.
+    expect((await app.request("/host/projects/maple-street/dream", { ...JSON_POST, body: "{}" })).status).toBe(202);
+    expect((await app.request("/host/dream/all", { method: "POST" })).status).toBe(415);
+    const held = await app.request("/host/dream/all", { ...JSON_POST, body: "{}" });
+    expect(held.status).toBe(409);
+    expect(await held.json()).toMatchObject({ error: "A dream is already running for maple-street. One runs at a time." });
+    expect(launched).toEqual([["--project", "maple-street"]]);
+
+    alive = false;
+    const started = await app.request("/host/dream/all", { ...JSON_POST, body: "{}" });
+    expect(started.status).toBe(202);
+    alive = true;
+    expect(await started.json()).toMatchObject({
+      started: true,
+      sessions: 5,
+      projects: 3,
+      run: { kind: "all", project: "maple-street", projects: 3, total: 5, done: 0, pid: 9191 },
+    });
+    expect(launched.at(-1)).toEqual(["--all"]);
+
+    // Dream all holds it now: a project dream is refused.
+    const second = await app.request("/host/projects/elmwood-garden/dream", { ...JSON_POST, body: "{}" });
+    expect(second.status).toBe(409);
+    expect(await second.json()).toMatchObject({ error: "Dream all is running over every project. One dream runs at a time." });
+    expect((await app.request("/host/dream/all", { ...JSON_POST, body: "{}" })).status).toBe(409);
+    expect(launched).toHaveLength(2);
+  });
+
+  it("walks project by project, the oldest pending session's project first, each project's sessions oldest first, and records the run", async () => {
+    const { host, dir, projectsDir } = await world();
+    const { runClaude, runs } = stubClaude();
+    const lines: string[] = [];
+    const seen: unknown[] = [];
+    const result = await runAllDream(host, {
+      projectsDir,
+      claudePath: "/stub/claude",
+      claudeSignedIn: signedIn,
+      runClaude,
+      pid: 5252,
+      alive: () => true,
+      onSession: (outcome, index, total, project) => {
+        lines.push(`${index + 1}/${total} ${project} ${outcome.session} ${outcome.outcome}`);
+        seen.push(readProjectDream(host.store, new Date(), () => true).run);
+      },
+    });
+    expect(lines).toEqual([
+      `1/5 maple-street ${MAPLE} ran`,
+      `2/5 seed-cli ${SEED} ran`,
+      `3/5 elmwood-garden ${ELM[0]} ran`,
+      `4/5 elmwood-garden ${ELM[1]} ran`,
+      `5/5 elmwood-garden ${ELM[2]} skipped:short`,
+    ]);
+    expect(runs).toHaveLength(4);
+    expect(result).toMatchObject({ ran: true, total: 5, projects: 3, failed: 0, stopped: null });
+    // While it runs, the record names the project being read.
+    expect(seen[1]).toMatchObject({ kind: "all", project: "seed-cli", done: 2, total: 5, projects: 3 });
+
+    const state = readProjectDream(host.store, new Date(), () => true);
+    expect(state.active).toBe(false);
+    expect(state.run).toMatchObject({
+      kind: "all",
+      project: "elmwood-garden",
+      projects: 3,
+      total: 5,
+      done: 5,
+      queued: 0,
+      failed: 0,
+      lastFailure: null,
+      error: null,
+      pid: 5252,
+    });
+    expect(state.run?.finishedAt).not.toBeNull();
+    expect(readDreamLedger(host.store)[SEED]).toMatchObject({ outcome: "ran", via: "project" });
+
+    // Run again: only what is new or failed since is read.
+    transcript(projectsDir, join(dir, "code", "maple-street"), "c3000000-0000-4000-8000-000000000002", "2026-12-01");
+    const again = await runAllDream(host, { projectsDir, claudePath: "/stub/claude", claudeSignedIn: signedIn, runClaude });
+    expect(again).toMatchObject({ ran: true, total: 1, projects: 1 });
+    expect(again.ran && again.outcomes.map((outcome) => outcome.session)).toEqual(["c3000000-0000-4000-8000-000000000002"]);
+    expect(runs).toHaveLength(5);
+  });
+
+  it("stops the whole run on a sign-in failure, and says why", async () => {
+    const { host, projectsDir } = await world();
+    const runs: string[][] = [];
+    const runClaude: ClaudeRunner = async (_claude, args) => {
+      runs.push(args);
+      return { code: 1, output: SIGNED_OUT_ANSWER };
+    };
+    const result = await runAllDream(host, { projectsDir, claudePath: "/stub/claude", claudeSignedIn: signedIn, runClaude });
+    expect(result).toMatchObject({ ran: true, total: 5, failed: 1, lastFailure: CLAUDE_SIGNED_OUT, stopped: CLAUDE_SIGNED_OUT });
+    expect(runs).toHaveLength(1);
+    expect(readProjectDream(host.store, new Date(), () => false).run).toMatchObject({
+      kind: "all",
+      project: "maple-street",
+      done: 1,
+      total: 5,
+      failed: 1,
+      lastFailure: CLAUDE_SIGNED_OUT,
+      error: CLAUDE_SIGNED_OUT,
+    });
+  });
+
+  it("ends the run the host claimed when the provider cannot run, and refuses while a project dream holds the slot", async () => {
+    const { host, projectsDir } = await world();
+    host.store.writeValue(PROJECT_DREAM_KEY, {
+      kind: "all",
+      project: "maple-street",
+      projects: 3,
+      pid: 6262,
+      provider: "claude-cli",
+      total: 5,
+      done: 0,
+      queued: 0,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      error: null,
+    });
+    expect(await runAllDream(host, { projectsDir, claudePath: "/stub/claude", claudeSignedIn: async () => false, pid: 6262 })).toEqual({
+      ran: false,
+      reason: CLAUDE_SIGNED_OUT,
+    });
+    expect(readProjectDream(host.store, new Date(), () => false).run).toMatchObject({ kind: "all", error: CLAUDE_SIGNED_OUT });
+
+    host.store.writeValue(PROJECT_DREAM_KEY, {
+      project: "seed-cli",
+      pid: 6363,
+      provider: "claude-cli",
+      total: 1,
+      done: 0,
+      queued: 0,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      error: null,
+    });
+    const { runClaude, runs } = stubClaude();
+    expect(await runAllDream(host, { projectsDir, claudePath: "/stub/claude", claudeSignedIn: signedIn, runClaude, alive: () => true })).toEqual({
+      ran: false,
+      reason: "A dream is already running for seed-cli. One runs at a time.",
+    });
+    expect(runs).toEqual([]);
+  });
+
+  it("skips a project deleted before the run reaches it", async () => {
+    const { host, projectsDir } = await world();
+    const lines: string[] = [];
+    // While the first project's session is read, the owner deletes the next one.
+    const runClaude: ClaudeRunner = async (_claude, args) => {
+      if (args[1]!.includes(MAPLE)) await host.api.invoke("memory.set_projects", { action: "delete", slug: "seed-cli", confirmedByUser: true });
+      return { code: 0 };
+    };
+    const result = await runAllDream(host, {
+      projectsDir,
+      claudePath: "/stub/claude",
+      claudeSignedIn: signedIn,
+      runClaude,
+      onSession: (_outcome, index, total, project) => lines.push(`${index + 1}/${total} ${project}`),
+    });
+    expect(lines).toEqual(["1/5 maple-street", "2/4 elmwood-garden", "3/4 elmwood-garden", "4/4 elmwood-garden"]);
+    expect(result).toMatchObject({ ran: true, total: 4, projects: 2 });
+    expect(readProjectDream(host.store, new Date(), () => false).run).toMatchObject({ total: 4, projects: 2, done: 4 });
+  });
+
+  it("holds back a delete of the project it is reading, and lets the others go", async () => {
+    const { host } = await world();
+    host.store.writeValue(PROJECT_DREAM_KEY, {
+      kind: "all",
+      project: "elmwood-garden",
+      projects: 3,
+      pid: 7272,
+      provider: "claude-cli",
+      total: 5,
+      done: 2,
+      queued: 0,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      error: null,
+    });
+    const app = createApp(host, { projectDream: { alive: () => true } });
+    const refused = await app.request("/host/projects/elmwood-garden/delete", { ...JSON_POST, body: "{}" });
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toEqual({
+      ok: false,
+      error: { code: "conflict", message: "Dream all is reading this project's sessions now. Delete it once Dream all has moved on or ended." },
+    });
+    expect(await host.silo.project.count({ where: { slug: "elmwood-garden" } })).toBe(1);
+    expect((await app.request("/host/projects/maple-street/delete", { ...JSON_POST, body: "{}" })).status).toBe(200);
   });
 });

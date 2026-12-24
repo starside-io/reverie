@@ -18,8 +18,8 @@
  * opt-in plugin update check (/host/updates), the opt-in auto dream
  * settings (/host/dream) and the desktop app (/host/app), behind the
  * Settings screen and the rail line, and the Projects screen's delete and
- * dream (/host/projects). Lifted from Fellowship's client.ts. Their writes
- * are JSON posts, as /rpc is. Delete runs memory.set_projects through the
+ * dream (/host/projects) and Dream all (/host/dream/all). Lifted from
+ * Fellowship's client.ts. Their writes are JSON posts, as /rpc is. Delete runs memory.set_projects through the
  * same registry, with confirmedByUser set by the owner's click.
  */
 
@@ -286,7 +286,12 @@ export interface ProjectDeleted {
 
 /** A project dream under way, or the last one. Mirrors ProjectDreamRun in mini-host's dream/project.ts. */
 export interface ProjectDreamRun {
+  /** "all" for Dream all. Older hosts leave it out: a project dream. */
+  kind?: "project" | "all";
+  /** The project dreamed, or for Dream all the one being read (the last one, once it ends). */
   project: string;
+  /** How many projects the run covers. Older hosts leave it out. */
+  projects?: number;
   pid: number | null;
   provider: DreamProvider;
   total: number;
@@ -314,6 +319,18 @@ export interface ProjectDreamPreview extends ProjectDreamState {
   /** Why the provider cannot run, or null. */
   problem: string | null;
   /** Sessions not dreamed yet, that a run would read. */
+  sessions: number;
+}
+
+/** What Dream all would do, before the owner says yes. */
+export interface AllDreamPreview extends ProjectDreamState {
+  provider: DreamProvider;
+  ollamaModel: string | null;
+  /** Why the provider cannot run, or null. */
+  problem: string | null;
+  /** Projects with sessions not dreamed yet. */
+  projects: number;
+  /** Sessions not dreamed yet, across those projects. */
   sessions: number;
 }
 
@@ -345,4 +362,13 @@ export const projects = {
   },
 
   dreamState: () => hostGet<ProjectDreamState>("/host/dream/project"),
+
+  dreamAllPreview: () => hostGet<AllDreamPreview>("/host/dream/all"),
+
+  /** Starts Dream all in the background. The host's refusal comes back as the error's message. */
+  async dreamAll(): Promise<ProjectDreamState & { started: boolean; sessions: number; projects: number }> {
+    const answer = await hostPost<ProjectDreamState & { started: boolean; sessions: number; projects: number }>("/host/dream/all", {});
+    if (!answer.body || (answer.status !== 200 && answer.status !== 202)) throw new Error(hostError(answer.body, answer.status));
+    return answer.body;
+  },
 };
