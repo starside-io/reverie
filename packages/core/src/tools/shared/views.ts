@@ -2,6 +2,7 @@ import { resolveCallNumber } from "../../domain/catalogue/call-number.js";
 import type { Db } from "../../domain/db.js";
 import { dayKey } from "../../schemas/common.js";
 import type { MemoryKind, MemoryScope, MemoryState, SourceKind, TrustTier } from "../../schemas/enums.js";
+import { quoteOrNull } from "../../schemas/source.js";
 import { ToolError, type ToolContext } from "../registry.js";
 import { renderRef, type RenderedRef } from "./refs.js";
 
@@ -44,7 +45,8 @@ export interface MemoryView {
     label: string;
     uri: string | null;
     trust: TrustTier;
-    quote: string;
+    /** The words cited, or null when the source holds none (the body is not the owner's words). */
+    quote: string | null;
   }>;
   /** Old numbers that still resolve to this memory, in library order. */
   aliases: string[];
@@ -101,7 +103,7 @@ export async function memoryView(ctx: ToolContext, memoryId: string, db: Db = ct
         label: entry.source.label,
         uri: entry.source.uri,
         trust: entry.source.trust as TrustTier,
-        quote: entry.quote,
+        quote: quoteOrNull(entry.quote),
       }))
       .sort((a, b) => (a.sourceId < b.sourceId ? -1 : a.sourceId > b.sourceId ? 1 : 0)),
     aliases: row.aliases.map((alias) => alias.oldCallNumber),

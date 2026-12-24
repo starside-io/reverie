@@ -20,7 +20,7 @@ import { defineTool, ToolError } from "../registry.js";
 import { enforceDiscipline, refuseFindings } from "../shared/discipline.js";
 import { confirmedByUser } from "../shared/inputs.js";
 import { projectShelfPath, resolveProject } from "../shared/project.js";
-import { capQuote, scopeRefFor, statedSource } from "../shared/session.js";
+import { capQuote, ownerSource, scopeRefFor } from "../shared/session.js";
 import { memoryView, type MemoryView } from "../shared/views.js";
 import { emitWritten } from "../shared/write-common.js";
 import { embeddingField, prepareEmbedding, storeEmbedding } from "../shared/embedding.js";
@@ -49,7 +49,8 @@ export const promoteProcedureInputSchema = z.object({
   /**
    * Where it came from, with the words it came from. A drafted procedure
    * carries the material's source; with none given, the owner's statement in
-   * this session is the source, quoted from `said` or the body.
+   * this session is the source, quoted from `said`. With no `said` either,
+   * the source keeps no quote: the body is not the owner's words.
    */
   sources: z
     .array(z.object({ source: sourceCreateSchema, quote: quoteSchema }))
@@ -82,7 +83,7 @@ export const tool = defineTool({
     "Writes a procedure, the one kind a model can never write alone: it changes how every later session behaves. Takes the rule, why, and how to apply it, and lands at trust confirmed. Refused outright for an external source. Discipline and the duplicate guard run. Show the owner the exact procedure and get an explicit yes first.",
   input: promoteProcedureInputSchema,
   async handler(ctx, input): Promise<PromoteProcedureResult> {
-    const sources = input.sources ?? [statedSource(ctx, input.said ?? input.body) as { source: z.input<typeof sourceCreateSchema>; quote: string }];
+    const sources = input.sources ?? [ownerSource(ctx, input.said) as { source: z.input<typeof sourceCreateSchema>; quote: string }];
 
     // Guardrail 4: never from an external source, whatever else it says.
     if (sources.some((entry) => entry.source.trust === "external")) {

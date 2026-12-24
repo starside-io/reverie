@@ -48,17 +48,20 @@ describe("no source, no memory", () => {
     expect(await uncited(host)).toEqual([]);
   });
 
-  it("the direct door cites the owner's words, quoted from `said` or the body", async () => {
+  it("the direct door cites the owner's words from `said`, and keeps no quote without it", async () => {
     const plain = await remember(host, { shelf: "LIF/HOM", body: "Prefers oat milk in coffee." });
     const said = await remember(host, {
       shelf: "LIF/HOM",
       body: "Waters the plants on 2026-12-27.",
       said: "I watered the plants today.",
     });
-    expect(plain.memory.sources).toEqual([
-      expect.objectContaining({ kind: "conversation", trust: "stated", quote: "Prefers oat milk in coffee." }),
+    // No `said`: the body is the assistant's wording, never passed off as the owner's.
+    expect(plain.memory.trust).toBe("confirmed");
+    expect(plain.memory.sources).toEqual([expect.objectContaining({ kind: "conversation", trust: "confirmed", quote: null })]);
+    expect(said.memory.trust).toBe("stated");
+    expect(said.memory.sources).toEqual([
+      expect.objectContaining({ kind: "conversation", trust: "stated", quote: "I watered the plants today." }),
     ]);
-    expect(said.memory.sources[0]?.quote).toBe("I watered the plants today.");
   });
 
   it("supersede cites the owner's words on the replacement", async () => {
@@ -85,8 +88,12 @@ describe("no source, no memory", () => {
   });
 
   it("merge keeps both sets of sources on the survivor", async () => {
-    const a = await remember(host, { shelf: "LIF/HOM", body: "Prefers oat milk in coffee." });
-    const b = await remember(host, { shelf: "LIF/HOM", body: "Likes oat milk lattes with cinnamon." });
+    const a = await remember(host, { shelf: "LIF/HOM", body: "Prefers oat milk in coffee.", said: "Prefers oat milk in coffee." });
+    const b = await remember(host, {
+      shelf: "LIF/HOM",
+      body: "Likes oat milk lattes with cinnamon.",
+      said: "Likes oat milk lattes with cinnamon.",
+    });
     const merged = await host.invoke<{ memory: { sources: Array<{ quote: string }> } }>("memory.merge", {
       survivor: a.memory.call,
       absorbed: b.memory.call,

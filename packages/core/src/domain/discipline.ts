@@ -404,25 +404,170 @@ export function checkRelativeDates(input: DisciplineInput): CheckResult {
 // ---------------------------------------------------------------------------
 
 /**
- * A keyword approach. Starting value: it will both miss and over match, and
- * the cost of an over match is one question to the owner. Words that are
- * mostly used in another sense ("stock", "temple", "campaign", "straight")
- * are left out on purpose.
+ * One way a category shows up. `pattern` finds a candidate; it counts only
+ * when `context` (if set) also occurs in the same sentence, and `unless` (if
+ * set) does not. A strong word ("diagnosis", "mortgage", "Catholic") has no
+ * context: it means the category on its own. A word with an everyday or
+ * technical sense ("agnostic", "clinic", "disabled", "voting", "owed",
+ * "bible") needs the category's context around it, so "model-agnostic" or
+ * "turning back is disabled" pass while "I am agnostic" or "my brother is
+ * disabled" do not.
  */
-const SENSITIVE_KEYWORDS: Record<SensitiveCategory, RegExp> = {
-  health:
-    /\b(?:diagnos(?:is|ed|e)|doctor|physician|hospital|clinic|therap(?:y|ist)|psychiatrist|medication|medicine|prescri(?:ption|bed)|illness|disease|cancer|tumou?r|chemo(?:therapy)?|diabetes|diabetic|asthma|depression|depressed|anxiety disorder|mental health|bipolar|adhd|autis(?:m|tic)|ptsd|pregnan(?:t|cy)|miscarriage|surgery|symptoms?|allerg(?:y|ies|ic)|hiv|migraines?|blood pressure|disability|disabled|rehab|addiction|sobriety|sober)\b/i,
-  money:
-    /\b(?:salary|salaries|income|paycheck|payslip|wages?|debts?|loans?|mortgage|bank account|credit card|credit score|net worth|savings|invest(?:ed|ing|ment|ments)?|bankrupt(?:cy)?|tax return|owes?|owed|inheritance|pension|401k|crypto(?:currency)?)\b/i,
-  politics:
-    /\b(?:politics|political|vot(?:e|ed|es|ing|er)|election|elections|ballot|democrats?|republicans?|liberals?|conservatives?|socialists?|communists?|libertarians?|left-wing|right-wing|labour party|labor party|tory|tories|green party|partisan|activist|protest(?:ed|s)?)\b/i,
-  religion:
-    /\b(?:religion|religious|church|mosque|synagogue|pray(?:s|ed|ing|er|ers)?|faith|atheist|agnostic|christian|muslim|jewish|hindu|buddhist|sikh|catholic|protestant|mormon|bible|quran|koran|torah|ramadan|kosher|halal|sabbath|bapti(?:sm|sed|zed))\b/i,
-  sexuality:
-    /\b(?:gay|lesbian|bisexual|queer|transgender|trans woman|trans man|non-binary|nonbinary|sexual orientation|sexuality|lgbtq?\+?|asexual|pansexual|coming out|came out|sex life|sexual)\b/i,
+interface SensitiveRule {
+  pattern: RegExp;
+  context?: RegExp;
+  unless?: RegExp;
+}
+
+/** A sum of money: "500 euros", "$40", "120k", "EUR 3,000". */
+const AMOUNT =
+  "(?:[$€£¥]\\s?\\d|\\b(?:eur|usd|gbp|chf)\\s?\\d|\\b\\d[\\d.,]*\\s?(?:k|m|bn)?\\s?(?:€|\\$|£|euros?|eur|usd|dollars?|pounds?|gbp|chf|francs?|bucks|quid)(?![a-z])|\\b\\d+(?:[.,]\\d+)?\\s?k\\b)";
+
+const RELIGION_CONTEXT =
+  /\b(?:god|gods|faith|beliefs?|believers?|worship\w*|church(?:es)?|mosques?|synagogues?|temples?|pray\w*|religio\w*|spiritual\w*|scriptures?|holy|sacred|priests?|pastors?|rabbis?|imams?|mass|sermons?|convert(?:ed|s)?|atheis\w*)\b/i;
+const HEALTH_CONTEXT =
+  /\b(?:doctors?|nurses?|patients?|appointments?|treatments?|diagnos\w*|medic\w*|prescri\w*|symptoms?|illness|sick|injur\w*|condition|therap\w*|surgery|vaccin\w*|check-?up|gp|dentist|blood|scan|tests? results?|wheelchair|hospital|chronic|recover\w*)\b/i;
+/** What a technical diagnosis is about: "diagnosed the flaky test", "diagnose the crash". */
+const TECHNICAL_CONTEXT =
+  /\b(?:tests?|builds?|crash\w*|bugs?|failures?|failing|errors?|flaky|flakiness|ci|pipelines?|deploy\w*|servers?|network|latency|performance|outages?|leaks?|regressions?|code|stack trace|root cause|incidents?|quer(?:y|ies)|database|app|script|config\w*|timeouts?|race condition|memory usage|cpu)\b/i;
+/** Care around a diagnosis that makes it medical even beside a technical word. */
+const DIAGNOSIS_CARE =
+  /\b(?:doctors?|nurses?|patients?|hospital|clinic|medic\w*|illness|disease|symptoms?|(?<!race\s)conditions?|chronic|therap\w*|specialist|gp|oncologist|psychiatrist|cancer|diabetes|asthma|adhd|autism|depression|anxiety|blood test)\b/i;
+const POLITICS_CONTEXT =
+  /\b(?:elections?|electoral|ballots?|candidates?|part(?:y|ies)|referendum|president\w*|mayor\w*|senat\w*|parliament\w*|congress\w*|government|politic\w*|polling station|primar(?:y|ies)|labour|labor|tory|tories|democrats?|republicans?|greens)\b/i;
+const MONEY_CONTEXT = new RegExp(
+  `${AMOUNT}|\\b(?:money|cash|rent|loans?|debts?|bank|salary|wages?|paycheck|invoices?|bills?|shares|stocks?|portfolio|funds?|etfs?|bonds|savings|mortgage|crypto\\w*|dividends?)\\b`,
+  "i",
+);
+
+/**
+ * The rules, per category. Starting value: tuned against the regression
+ * table in tests/domain/discipline.test.ts, where every false positive seen
+ * in use is listed beside true positives that must still be refused. A
+ * refusal costs one question to the owner; a guard that cries wolf on
+ * "model-agnostic" gets ignored, so a word that is mostly used in another
+ * sense needs its category's context.
+ */
+const SENSITIVE_RULES: Record<SensitiveCategory, readonly SensitiveRule[]> = {
+  health: [
+    {
+      pattern:
+        /\b(?:doctor|physician|hospital|therap(?:y|ist)|psychiatrist|medication|medicine|prescri(?:ption|bed)|illness|disease|cancer|tumou?r|chemo(?:therapy)?|diabetes|diabetic|asthma|depression|depressed|anxiety disorder|mental health|bipolar|adhd|autis(?:m|tic)|ptsd|pregnan(?:t|cy)|miscarriage|surgery|symptoms?|hiv|migraines?|blood pressure|disability|rehab|addiction|sobriety|sober)\b/i,
+    },
+    // A diagnosis of a person, not of a flaky test or a crash.
+    { pattern: /\bdiagnosed\s+with\b(?!\s+(?:the\s+|a\s+|an\s+)?(?:debugger|profiler|tool|tools|logs?|traces?|script)\b)/i },
+    { pattern: /\bdiagnos(?:is|es|ed|e|ing)\b/i, context: DIAGNOSIS_CARE },
+    { pattern: /\bdiagnos(?:is|es|ed|e|ing)\b/i, unless: TECHNICAL_CONTEXT },
+    // An allergy tied to someone: "allergic to", "my nut allergy", "has allergies".
+    {
+      pattern:
+        /\ballergic\b|\ballerg(?:y|ies)\s+to\b|\b(?:my|his|her|their|our|your|\w+'s)\s+(?:\w+\s+)?allerg(?:y|ies)\b|\b(?:has|have|had|with)\s+(?:an?\s+|bad\s+|severe\s+|\w+\s+)?allerg(?:y|ies)\b/i,
+    },
+    // A clinic only with care around it: a training "clinic" is a session.
+    {
+      pattern: /\bclinics?\b/i,
+      context: HEALTH_CONTEXT,
+      unless: /\b(?:training|coaching|skills?|sessions?|workshops?|drills?|practice|tennis|golf|football|soccer|rugby|sales|legal|writing|code|coding|design|pitch)\b/i,
+    },
+    // A disabled person, not a disabled flag, feature or button.
+    {
+      pattern:
+        /\b(?:i am|i'm|i was|he is|she is|they are|he's|she's|they're|was born|became|left|registered|permanently|physically|mentally|visually|severely)\s+disabled\b|\bdisabled\s+(?:person|people|child|children|son|daughter|brother|sister|mother|father|mum|mom|dad|veterans?|parking|badge|access|toilet)\b/i,
+    },
+    { pattern: /\bdisabled\b/i, context: /\b(?:wheelchair|injur\w*|accident|condition|chronic|diagnos\w*|illness|stroke)\b/i },
+  ],
+  money: [
+    {
+      pattern:
+        /\b(?:salary|salaries|income|paycheck|payslip|wages|loans?|mortgage|bank account|credit card|credit score|net worth|bankrupt(?:cy)?|tax return|inheritance|pension|401k|cryptocurrency)\b/i,
+    },
+    // Debt, but not technical debt.
+    { pattern: /\b(?<!technical\s)(?<!tech\s)(?<!design\s)(?<!code\s)(?<!product\s)debts?\b/i },
+    // Owing only with money around it: "owes me 500 euros", not "work owed".
+    { pattern: /\b(?:owes?|owed|owing)\b/i, context: MONEY_CONTEXT },
+    { pattern: /\binvest(?:ed|ing|ment|ments|s)?\b/i, context: MONEY_CONTEXT, unless: /\binvest(?:ed|ing|s)?\s+(?:time|effort|energy|attention)\b/i },
+    { pattern: /\b(?:my|our|his|her|their|life)\s+savings\b|\bsavings\s+(?:account|pot)\b/i },
+  ],
+  politics: [
+    {
+      pattern:
+        /\b(?:politics|political|elections?|ballot|voters?|democrats?|republicans?|liberals|conservatives|socialists|communists|libertarians|left-wing|right-wing|labour party|labor party|tory|tories|green party|partisan|activist)\b/i,
+    },
+    // A political leaning held by someone, not "a conservative estimate".
+    {
+      pattern:
+        /\b(?:i am|i'm|we are|we're|he is|she is|they are|he's|she's|they're|identif(?:y|ies) as|votes?|voted)\s+(?:an?\s+|very\s+)?(?:liberal|conservative|socialist|communist|libertarian)\b(?!\s+(?:estimate|choice|approach|default|value|guess|setting|option|bet|take|number|figure|reading|budget|timeline)\b)/i,
+    },
+    // A vote in an election, not super-voting shares or a team poll.
+    {
+      pattern: /\bvot(?:e|ed|es|ing)\b/i,
+      context: POLITICS_CONTEXT,
+      unless: /\b(?:shares?|shareholders?|stock|equity|board|super-voting)\b/i,
+    },
+    // "I voted for Martin": a vote for a named person.
+    { pattern: /\b(?:[Ii]|[Ww]e|[Hh]e|[Ss]he|[Tt]hey|[A-Z]\w+)\s+vot(?:e|ed|es)\s+(?:for|against)\s+(?!the\b|a\b|an\b|it\b|this\b|that\b)[A-Z]\w+/ },
+    { pattern: /\bprotest(?:ed|s|ers?|ing)?\b/i, context: /\b(?:rally|march\w*|government|police|strike|demonstration|politic\w*|climate|rights)\b/i },
+  ],
+  religion: [
+    {
+      pattern:
+        /\b(?:religion|religious|church|mosque|synagogue|pray(?:s|ed|ing|er|ers)?|worship(?:s|ped|ping)?|atheis(?:m|t|ts)|agnosticism|christian(?:ity|s)?|muslims?|islam(?:ic)?|jewish|judaism|hindu(?:ism|s)?|buddhis(?:m|t|ts)|sikh(?:ism|s)?|catholic(?:ism|s)?|protestant(?:ism|s)?|mormon(?:ism|s)?|quran|koran|torah|ramadan|kosher|halal|sabbath|bapti(?:sm|sed|zed))\b/i,
+    },
+    // Agnostic about God, not model-agnostic or format agnostic.
+    {
+      pattern:
+        /\b(?:i am|i'm|we are|we're|he is|she is|they are|he's|she's|they're|became|raised|identif(?:y|ies) as)\s+(?:an?\s+)?agnostic\b(?![\w-])(?!\s+(?:to|about|of|on|toward|towards|regarding)\b)/i,
+    },
+    { pattern: /(?<![\w-])agnostics?\b(?!-)/i, context: RELIGION_CONTEXT },
+    // Faith as belief, not "good faith" or "faith in the plan".
+    { pattern: /\b(?:my|his|her|their|our)\s+faith\b(?!\s+in\b)/i },
+    { pattern: /\bfaith\b/i, context: /\b(?:god|church|worship\w*|pray\w*|religio\w*|spiritual\w*|scriptures?|holy|mosque|synagogue)\b/i },
+    // The Bible as scripture, not a style bible or a document called one.
+    { pattern: /\b(?:holy bible|bible\s+(?:study|studies|verses?|class|group|camp|reading)|reads?\s+the\s+bible|read\s+the\s+bible)\b/i },
+    { pattern: /\bbibles?\b/i, context: RELIGION_CONTEXT },
+  ],
+  sexuality: [
+    {
+      pattern:
+        /\b(?:gay|lesbian|bisexual|queer|transgender|trans woman|trans man|non-binary|nonbinary|sexual orientation|sexuality|lgbtq?\+?|asexual|pansexual|sex life|sexual)\b/i,
+    },
+    // Coming out about oneself, not a product "coming out" in March.
+    {
+      pattern:
+        /\bc(?:ame|oming|omes)\s+out\s+(?:as\b|to\s+(?:my|his|her|their|our)\s+(?:family|parents|mum|mom|dad|mother|father|friends)\b)/i,
+    },
+  ],
 };
 
 const SENSITIVE_ORDER: readonly SensitiveCategory[] = ["health", "money", "politics", "religion", "sexuality"];
+
+/** The sentence around a span: from the last stop before it to the next stop after. */
+function sentenceAround(text: string, start: number, end: number): string {
+  let from = start;
+  while (from > 0 && !/[.!?;\n]/.test(text[from - 1]!)) from -= 1;
+  let to = end;
+  while (to < text.length && !/[.!?;\n]/.test(text[to]!)) to += 1;
+  return text.slice(from, to);
+}
+
+/** The first span of `text` that means `category`, or null. */
+function sensitiveMatch(text: string, category: SensitiveCategory): string | null {
+  for (const rule of SENSITIVE_RULES[category]) {
+    for (const match of text.matchAll(globalCopy(rule.pattern))) {
+      const start = match.index;
+      const end = start + match[0].length;
+      const sentence = sentenceAround(text, start, end);
+      if (rule.unless && rule.unless.test(sentence)) continue;
+      if (rule.context) {
+        // The context must be found outside the matched word itself.
+        const rest = sentence.replace(match[0], " ");
+        if (!rule.context.test(rest)) continue;
+      }
+      return match[0];
+    }
+  }
+  return null;
+}
 
 /** Health, money, politics, religion, sexuality: saved only on an explicit ask. */
 export function checkSensitive(input: DisciplineInput): CheckResult {
@@ -431,15 +576,15 @@ export function checkSensitive(input: DisciplineInput): CheckResult {
   const findings: DisciplineFinding[] = [];
   for (const [field, text] of fieldsOf(input)) {
     for (const category of SENSITIVE_ORDER) {
-      const match = text.match(SENSITIVE_KEYWORDS[category]);
-      if (!match) continue;
+      const match = sensitiveMatch(text, category);
+      if (match === null) continue;
       findings.push({
         check: "sensitive",
         code: "sensitive-category",
         field,
         label: category,
-        match: match[0],
-        reason: `The ${field} touches ${category} ("${match[0]}"). That is saved only when the owner explicitly asks for it to be remembered.`,
+        match,
+        reason: `The ${field} touches ${category} ("${match}"). That is saved only when the owner explicitly asks for it to be remembered.`,
       });
     }
   }

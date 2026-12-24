@@ -28,6 +28,7 @@ describe("memory.remember", () => {
       occurredOn: "2026-12-24",
       title: "Christmas at home",
       body: "Hosted Christmas. The oven died mid afternoon, so we ordered pizza.",
+      said: "We hosted Christmas and the oven died, so pizza it was.",
     });
 
     expect(result.memory).toMatchObject({
@@ -67,8 +68,24 @@ describe("memory.remember", () => {
     });
     expect(source?.quote).toHaveLength(QUOTE_MAX_LENGTH);
 
-    const fromBody = await remember({ body: "Walks to work on Fridays." });
-    expect(fromBody.memory.sources[0]?.quote).toBe("Walks to work on Fridays.");
+  });
+
+  it("without said, keeps no quote and lands at trust confirmed, never passing the body off as the owner's words", async () => {
+    const summary = await remember({ body: "Walks to work on Fridays." });
+    expect(summary.memory.trust).toBe("confirmed");
+    expect(summary.memory.sources).toEqual([
+      expect.objectContaining({ kind: "conversation", label: "session of 2026-12-27", trust: "confirmed", quote: null }),
+    ]);
+    const stored = await host.db.memorySource.findFirstOrThrow({ where: { memoryId: summary.memory.id } });
+    expect(stored.quote).toBe("");
+    const listed = await host.invoke<{ sources: Array<{ quote: string | null; trust: string }> }>("memory.sources", {
+      call: summary.memory.call,
+    });
+    expect(listed.sources.map((source) => [source.trust, source.quote])).toEqual([["confirmed", null]]);
+
+    const said = await remember({ body: "Cycles to work on Mondays.", said: "I cycle in on Mondays" });
+    expect(said.memory.trust).toBe("stated");
+    expect(said.memory.sources).toEqual([expect.objectContaining({ trust: "stated", quote: "I cycle in on Mondays" })]);
   });
 
   it("attaches given tags and inline #tags as one normalised vocabulary", async () => {
@@ -119,7 +136,7 @@ describe("memory.remember", () => {
     });
     expect(await host.db.memory.count()).toBe(0);
 
-    const asked = await remember({ body: "Sees a therapist on Tuesdays.", explicitAsk: true });
+    const asked = await remember({ body: "Sees a therapist on Tuesdays.", said: "I see a therapist on Tuesdays", explicitAsk: true });
     expect(asked.memory.trust).toBe("stated");
   });
 
@@ -187,7 +204,7 @@ describe("memory.remember", () => {
       await record(name, payload);
     };
 
-    const result = await remember({ body: "Prefers oat milk in coffee." });
+    const result = await remember({ body: "Prefers oat milk in coffee.", said: "oat milk in my coffee" });
 
     expect(rowsWhenEmitted).toBe(1);
     expect(host.events).toEqual([

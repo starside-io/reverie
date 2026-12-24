@@ -38,5 +38,5 @@ export {
   type PersonInput,
   type RenderedRef,
 } from "./refs.js";
-export { capQuote, scopeRefFor, statedSource } from "./session.js";
+export { capQuote, ownerSource, scopeRefFor, statedSource, unquotedSource } from "./session.js";
 export { findByCall, memoryView, type FoundByCall, type MemoryView } from "./views.js";

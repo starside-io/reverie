@@ -44,8 +44,16 @@ describe("memory.promote_procedure", () => {
       why: RULE.why,
       howToApply: RULE.howToApply,
     });
-    expect(result.memory.sources).toEqual([
-      expect.objectContaining({ kind: "conversation", trust: "stated", quote: RULE.body }),
+    // No `said`: the body is not the owner's words, so the source keeps no quote.
+    expect(result.memory.sources).toEqual([expect.objectContaining({ kind: "conversation", trust: "confirmed", quote: null })]);
+    const said = await host.invoke<PromoteProcedureResult>("memory.promote_procedure", {
+      ...RULE,
+      body: "Lint before every push.",
+      said: "always lint before you push",
+      confirmedByUser: true,
+    });
+    expect(said.memory.sources).toEqual([
+      expect.objectContaining({ kind: "conversation", trust: "stated", quote: "always lint before you push" }),
     ]);
   });
 

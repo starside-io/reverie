@@ -116,6 +116,7 @@ export type SnapshotRef = {
 /** One citation: a source the memory cites, and the quote. */
 export type SnapshotCitation = {
   sourceId: string;
+  /** The empty string when the source holds no quote (NO_QUOTE): never a cut of the body. */
   quote: string;
 };
 
@@ -288,7 +289,8 @@ export const snapshotRefSchema = z.object({
 
 export const snapshotCitationSchema = z.object({
   sourceId: idSchema,
-  quote: z.string().min(1).max(QUOTE_MAX_LENGTH, `A quote holds at most ${QUOTE_MAX_LENGTH} characters`),
+  // Empty is NO_QUOTE: a source that holds no words of the owner.
+  quote: z.string().max(QUOTE_MAX_LENGTH, `A quote holds at most ${QUOTE_MAX_LENGTH} characters`),
 });
 
 export const snapshotMemorySchema = z.object({

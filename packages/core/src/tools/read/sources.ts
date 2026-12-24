@@ -6,6 +6,7 @@ import { z } from "zod";
 
 import { RECALL_NOTICE } from "../../domain/recall/frame.js";
 import type { SourceKind, TrustTier } from "../../schemas/enums.js";
+import { quoteOrNull } from "../../schemas/source.js";
 import { defineTool } from "../registry.js";
 import { callSchema } from "../shared/inputs.js";
 import { findByCall } from "../shared/views.js";
@@ -19,8 +20,8 @@ export interface SourceEntry {
   /** When the source itself happened, when known. */
   occurredAt: string | null;
   createdAt: string;
-  /** The words this memory cites from it, at most 500 characters. */
-  quote: string;
+  /** The words this memory cites from it, at most 500 characters. Null when it cites none. */
+  quote: string | null;
   /** How many memories cite this source, this one included. */
   citedBy: number;
 }
@@ -38,7 +39,7 @@ export const tool = defineTool({
   title: "Sources",
   kind: "read",
   summary:
-    "The sources and quotes behind one memory, oldest first: kind, label, uri, trust, when, the quote, and how many memories cite the same source.",
+    "The sources and quotes behind one memory, oldest first: kind, label, uri, trust, when, the quote (null when the source holds none), and how many memories cite the same source.",
   input: z.object({ call: callSchema }),
   async handler(ctx, input): Promise<SourcesResult> {
     const found = await findByCall(ctx, input.call);
@@ -55,7 +56,7 @@ export const tool = defineTool({
         trust: row.source.trust as TrustTier,
         occurredAt: row.source.occurredAt?.toISOString() ?? null,
         createdAt: row.source.createdAt.toISOString(),
-        quote: row.quote,
+        quote: quoteOrNull(row.quote),
         citedBy: row.source._count.memories,
       }))
       .sort((a, b) =>

@@ -23,7 +23,7 @@ import { enforceDiscipline, refuseFindings } from "../shared/discipline.js";
 import { callSchema } from "../shared/inputs.js";
 import { projectShelfPath } from "../shared/project.js";
 import { buildRefs, personInputSchema } from "../shared/refs.js";
-import { capQuote, statedSource } from "../shared/session.js";
+import { capQuote, ownerSource } from "../shared/session.js";
 import { memoryView, type MemoryView } from "../shared/views.js";
 import { embeddingField, prepareEmbedding, storeEmbedding } from "../shared/embedding.js";
 import type { EmbeddingOutcome } from "../../domain/embeddings.js";
@@ -55,7 +55,11 @@ export const supersedeInputSchema = z.object({
   howToApply: optionalText,
   /** Defaults to the old entry's importance. */
   importance: importanceSchema.optional(),
-  /** The owner's own words, when the body restates them. The quote is taken from here, else the body. */
+  /**
+   * The owner's own words, when the body restates them. The quote is taken
+   * from here and the replacement is trust stated. With none, the source
+   * keeps no quote and the replacement is trust confirmed.
+   */
   said: z.string().trim().min(1).max(BODY_MAX_LENGTH).optional(),
   explicitAsk: z.boolean().default(false),
 });
@@ -82,7 +86,7 @@ export const tool = defineTool({
   title: "Supersede a memory",
   kind: "write",
   summary:
-    "The world changed, not the wording: closes one entry with validTo, keeps it on its shelf marked superseded, and shelves its replacement at its own date with its own number. The replacement keeps the old shelf, kind, scope, tags and people unless told otherwise, is trust stated, and cites the owner's words. Discipline runs. Never makes a procedure.",
+    "The world changed, not the wording: closes one entry with validTo, keeps it on its shelf marked superseded, and shelves its replacement at its own date with its own number. The replacement keeps the old shelf, kind, scope, tags and people unless told otherwise, and cites the owner's words passed as said at trust stated; without said the source keeps no quote and the replacement is trust confirmed. Discipline runs. Never makes a procedure.",
   input: supersedeInputSchema,
   handler: (ctx, input) => commitSupersede(ctx, input),
   auditIds: (input, result) =>
@@ -107,7 +111,9 @@ export async function commitSupersede(
   input: ParsedSupersedeInput,
   drafted?: DraftedProvenance,
 ): Promise<SupersedeToolResult> {
-  const sourceTrust: TrustTier = drafted?.sourceTrust ?? "stated";
+  // Only the owner's own words are `stated`; see commitRemember.
+  const ownWords = input.said !== undefined;
+  const sourceTrust: TrustTier = drafted?.sourceTrust ?? (ownWords ? "stated" : "confirmed");
   const { row } = await loadByCall(ctx, input.call);
   await refuseSuperseded(ctx, row, "superseded again");
   if (row.state !== "active") {
@@ -187,13 +193,13 @@ export async function commitSupersede(
       why,
       howToApply,
       importance: input.importance ?? row.importance,
-      trust: drafted?.trust ?? "stated",
+      trust: drafted?.trust ?? (ownWords ? "stated" : "confirmed"),
       tags: input.tags ?? old.tags.map((entry) => entry.tag.slug),
       refs,
       sources: [
         drafted
           ? { source: drafted.citation.source, quote: capQuote(drafted.citation.quote) }
-          : statedSource(ctx, input.said ?? input.body),
+          : ownerSource(ctx, input.said),
       ],
     },
     mutation(ctx),

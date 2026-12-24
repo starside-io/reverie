@@ -356,6 +356,71 @@ describe("sensitive categories", () => {
     }
   });
 
+  // Regression table: every false positive seen in use passes, and the
+  // true positives beside them are still refused.
+  const FALSE_POSITIVES: string[] = [
+    "Reverie stays model-agnostic: any provider works.",
+    "The planner is mission-agnostic by design.",
+    "Keep the exporter format agnostic.",
+    "The tool is agnostic to the storage engine.",
+    "Thursday is the training clinic session for the juniors.",
+    "Book the coaching clinic for the sales team.",
+    "With the siege shield disabled, the boss is open to damage.",
+    "Once the gate closes, turning back is disabled.",
+    "The export button is disabled until a shelf is picked.",
+    "The founders hold super-voting shares in the company setup.",
+    "The team is voting on the logo in the channel.",
+    "List the work owed to the client before the review.",
+    "Next step: decide what is owed next.",
+    "LinkedIn post angles: allergies, remote work, hiring.",
+    "The source-of-truth document is the spec; never call it a bible.",
+    "Never call the source-of-truth document a bible.",
+    "Paying down technical debt comes first.",
+    "Invested time in the onboarding flow.",
+    "The retry policy is conservative.",
+    "The new album is coming out in March.",
+    "Acted in good faith with the vendor.",
+    "Diagnosed the flaky test in the checkout suite.",
+    "The diagnosis of the build failure took an hour.",
+    "Diagnose the crash before shipping.",
+    "Diagnosed it with the profiler: a race condition.",
+  ];
+
+  it.each(FALSE_POSITIVES)("passes %j", (body) => {
+    expect(checkSensitive(input({ body })).findings).toEqual([]);
+  });
+
+  const TRUE_POSITIVES: Array<[string, string]> = [
+    ["I am Catholic.", "religion"],
+    ["I am agnostic and was raised without church.", "religion"],
+    ["Sam Rivera is agnostic about God.", "religion"],
+    ["We read the Bible together at home.", "religion"],
+    ["Her faith matters a great deal to her.", "religion"],
+    ["My diagnosis of diabetes came in March 2024.", "health"],
+    ["Jane Doe was diagnosed with asthma in 2019.", "health"],
+    ["Her doctor confirmed the diagnosis.", "health"],
+    ["Sam Rivera was diagnosed after a blood test.", "health"],
+    ["Jane Doe has a clinic appointment with her doctor on 2027-01-12.", "health"],
+    ["My brother is disabled and uses a wheelchair.", "health"],
+    ["Lea is allergic to peanuts.", "health"],
+    ["John Doe's nut allergy is severe.", "health"],
+    ["I voted for Martin.", "politics"],
+    ["Jane votes in every town election.", "politics"],
+    ["He is a conservative and reads the party paper.", "politics"],
+    ["My salary is 120k.", "money"],
+    ["Sam owes me 500 euros.", "money"],
+    ["John Doe invested 10k in index funds.", "money"],
+    ["The debt to the bank is paid off.", "money"],
+    ["Sam Rivera came out to his parents.", "sexuality"],
+  ];
+
+  it.each(TRUE_POSITIVES)("still refuses %j as %s", (body, category) => {
+    const check = checkSensitive(input({ body }));
+    expect(check.ok).toBe(false);
+    expect(check.findings.map((finding) => finding.label)).toContain(category);
+    expect(checkSensitive(input({ body, explicitAsk: true })).ok).toBe(true);
+  });
+
   it("reports the categories whatever the ask flag says", () => {
     expect(
       sensitiveCategories(input({ body: "John Doe prays daily and has a mortgage." })),

@@ -137,7 +137,7 @@ describe("no instructions from outside", () => {
   });
 
   it("import refuses a procedure at trust external, and external text addressed to the assistant", async () => {
-    await remember(host, { shelf: "LIF/HOM", body: "The boiler is serviced every autumn." });
+    await remember(host, { shelf: "LIF/HOM", body: "The boiler is serviced every autumn.", said: "The boiler is serviced every autumn." });
     const { snapshot } = await host.invoke<ExportResult>("memory.export", {});
     const procedure = JSON.parse(JSON.stringify(snapshot));
     Object.assign(procedure.memories[0], { kind: "procedure", trust: "external", why: "x", howToApply: "y" });

@@ -100,7 +100,7 @@ describe("memory.update", () => {
   });
 
   it("emits memory.memory.written with no text and audits ids only", async () => {
-    const first = await remember(host, { body: "Prefers oat milk in coffee." });
+    const first = await remember(host, { body: "Prefers oat milk in coffee.", said: "oat milk in my coffee" });
     host.events.length = 0;
     await update({ call: first.memory.call, body: "Prefers oat milk in coffee, never soy." });
     expect(host.events).toEqual([

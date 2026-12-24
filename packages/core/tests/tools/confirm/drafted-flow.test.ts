@@ -171,7 +171,7 @@ describe("a draft, confirmed, runs the real tool it names", () => {
     });
 
     it("refine updates the same memory, same number, citing the draft's source and quote in one refine version", async () => {
-      const old = await remember(host, { shelf: "LIF/HOM", body: "Prefers oat milk in coffee." });
+      const old = await remember(host, { shelf: "LIF/HOM", body: "Prefers oat milk in coffee.", said: "Prefers oat milk in coffee." });
       const text = "I take oat milk in my coffee, never dairy.";
       const { proposed, decided } = await reconcileAndConfirm(
         host,
@@ -298,13 +298,14 @@ describe("a draft, confirmed, runs the real tool it names", () => {
     };
     const made = await host.invoke<{ memory: { call: string; trust: string; sources: Array<{ kind: string; trust: string }> } }>(
       "memory.remember",
-      { kind: "fact", shelf: "LIF/HOM", body: "Prefers oat milk in coffee.", ...smuggled },
+      { kind: "fact", shelf: "LIF/HOM", body: "Prefers oat milk in coffee.", said: "oat milk in my coffee", ...smuggled },
     );
     expect(made.memory.trust).toBe("stated");
     expect(made.memory.sources).toEqual([expect.objectContaining({ kind: "conversation", trust: "stated" })]);
     const replaced = await host.invoke<{ replacement: { trust: string; sources: Array<{ trust: string }> } }>("memory.supersede", {
       call: made.memory.call,
       body: "Prefers soy milk in coffee since 2026-12-20.",
+      said: "soy milk now",
       ...smuggled,
     });
     expect(replaced.replacement.trust).toBe("stated");

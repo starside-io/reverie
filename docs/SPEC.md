@@ -133,7 +133,7 @@ one from a model's draft.
 | Tier | Means | Weight |
 | --- | --- | --- |
 | `stated` | You said it, in your words | 1.0 |
-| `confirmed` | Drafted by a model, confirmed in review | 0.9 |
+| `confirmed` | Drafted by a model, confirmed in review, or remembered at the direct door in the assistant's wording | 0.9 |
 | `inferred` | Drafted, auto-accepted under policy | 0.6 |
 | `external` | Read from a page, file or tool result | 0.3 |
 
@@ -599,7 +599,7 @@ recorded in every silo that ran it.
 | `Tag`, `MemoryTag` | slug, colour | Lowercase slug, unique. Merge rewrites the join rows only. |
 | `MemoryRef` | memoryId, role (`attendee`, `occasion`, `mentions`), uri, label, resolved | How a memory points into Fellowship. `uri` is null and `label` holds the name while unresolved. Never a foreign key. |
 | `MemoryVersion` | operation, actor, contentSha256, body or null | Immutable. Redaction clears the content and keeps the actor and the time. |
-| `Source`, `MemorySource` | kind, uri, label, occurredAt, trust; quote | The raw transcript is not copied in. Quote capped at 500 characters. |
+| `Source`, `MemorySource` | kind, uri, label, occurredAt, trust; quote | The raw transcript is not copied in. Quote capped at 500 characters. An empty quote means the source holds none (a direct-door memory with no `said`); views show it as null. |
 | `MemoryLink` | fromId, toId, relation (`elaborates`, `contradicts`, `derived-from`) | `contradicts` is what the conflicts screen reads. |
 | `Embedding` | memoryId, model, dim, vector | A cache of body and model. |
 | `SessionNote` | sessionId, body, expiresAt | Scratch for one working session. Input to extraction, never recalled outside it. |
@@ -901,8 +901,14 @@ review.
 
 ### The direct door
 
-`memory.remember` writes at once with trust `stated`, because you asking is the
-confirmation. It still runs discipline and the duplicate guard. With no shelf
+`memory.remember` writes at once, because you asking is the confirmation. Your
+own words, passed as `said`, are its quote and it lands at trust `stated`.
+Without `said` the body is the assistant's wording, not yours: the source is
+the same conversation, at trust `confirmed`, with no quote (stored as the empty
+string, since the column is not null, and shown as null by every view), and the
+memory lands at trust `confirmed`. The body is never cut into a quote.
+`memory.supersede` and `memory.promote_procedure` cite the same way when they
+are given no source. It still runs discipline and the duplicate guard. With no shelf
 given it lands on Returns and says so (a project scoped entry lands on its
 project's shelf), and it is never refused for want of a home.
 
@@ -1077,9 +1083,9 @@ describing are a starting reading of the name and are marked so.
 
 | Tool | Purpose |
 | --- | --- |
-| `memory.remember` | The direct door: writes at once with trust `stated`, discipline and duplicate guard still run, Returns when no shelf is given. |
+| `memory.remember` | The direct door: writes at once, at trust `stated` quoting `said`, else at trust `confirmed` with no quote. Discipline and duplicate guard still run, Returns when no shelf is given. |
 | `memory.update` | A new version of one memory, same call number. Never an in-place edit. |
-| `memory.supersede` | Closes one entry with `validTo` and shelves its replacement at its own date. |
+| `memory.supersede` | Closes one entry with `validTo` and shelves its replacement at its own date. Cites as `memory.remember` does: `stated` quoting `said`, else `confirmed` with no quote. |
 | `memory.touch` | Moves `lastConfirmedAt`: the owner says it is still true. Starting reading. |
 | `memory.pin` | Sets or clears `pinned`. Starting reading. |
 | `memory.retire` | Moves to the stacks and keeps history. |

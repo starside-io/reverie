@@ -21,7 +21,7 @@ describe("memory.supersede", () => {
 
   it("closes the old entry with validTo and shelves the replacement at its own date", async () => {
     const old = await address();
-    const result = await supersede({ call: old.memory.call, body: "Lives on Oak Street.", occurredOn: "2026-12-20" });
+    const result = await supersede({ call: old.memory.call, body: "Lives on Oak Street.", said: "Lives on Oak Street.", occurredOn: "2026-12-20" });
 
     expect(result.old).toMatchObject({
       call: old.memory.call,
@@ -60,7 +60,7 @@ describe("memory.supersede", () => {
   it("emits superseded and written after the commit, with no text", async () => {
     const old = await address();
     host.events.length = 0;
-    const result = await supersede({ call: old.memory.call, body: "Lives on Oak Street." });
+    const result = await supersede({ call: old.memory.call, body: "Lives on Oak Street.", said: "we moved to Oak Street" });
     expect(host.events).toEqual([
       {
         name: "memory.memory.superseded",

@@ -20,7 +20,7 @@ import type { DraftedProvenance } from "../shared/confirm-drafted.js";
 import { enforceDiscipline, refuseFindings } from "../shared/discipline.js";
 import { projectShelfPath, resolveProject } from "../shared/project.js";
 import { buildRefs, personInputSchema } from "../shared/refs.js";
-import { capQuote, scopeRefFor, statedSource } from "../shared/session.js";
+import { capQuote, ownerSource, scopeRefFor } from "../shared/session.js";
 import { memoryView, type MemoryView } from "../shared/views.js";
 import { emitWritten } from "../shared/write-common.js";
 import { embeddingField, prepareEmbedding, storeEmbedding } from "../shared/embedding.js";
@@ -68,7 +68,9 @@ export const rememberInputSchema = z.object({
   importance: importanceSchema.default(3),
   /**
    * The owner's own words, when the body restates them. The quote is taken
-   * from here, else from the body, and capped at 500 characters.
+   * from here, capped at 500 characters, and the memory lands at trust
+   * stated. With none, the body is the assistant's wording: the source keeps
+   * no quote and the memory lands at trust confirmed.
    */
   said: z.string().trim().min(1).max(BODY_MAX_LENGTH).optional(),
   /** True only when the owner explicitly asked to keep something sensitive (section 7). */
@@ -105,7 +107,7 @@ export const tool = defineTool({
   title: "Remember this",
   kind: "write",
   summary:
-    "The direct door: what the owner says goes straight in with trust stated, because the owner asking is the confirmation. Discipline and the duplicate guard still run. With no shelf it lands on Returns and says so. The owner's words are its source. Names stay unresolved labels; pass module:// URIs for people the people module already knows. A procedure is refused here: use memory.promote_procedure.",
+    "The direct door: what the owner says goes straight in, because the owner asking is the confirmation. Pass the owner's own words as said: they become the quote and the memory lands at trust stated. Without said the body is your wording, so the source keeps no quote and the memory lands at trust confirmed. Discipline and the duplicate guard still run. With no shelf it lands on Returns and says so. Names stay unresolved labels; pass module:// URIs for people the people module already knows. A procedure is refused here: use memory.promote_procedure.",
   input: rememberInputSchema,
   handler: (ctx, input) => commitRemember(ctx, input),
   auditIds: (_input, result) =>
@@ -125,7 +127,11 @@ export async function commitRemember(
   input: ParsedRememberInput,
   drafted?: DraftedProvenance,
 ): Promise<RememberResult> {
-  const sourceTrust: TrustTier = drafted?.sourceTrust ?? "stated";
+  // Only the owner's own words are `stated`. A body with no `said` is the
+  // assistant's wording, confirmed by the owner asking: `confirmed`, as a
+  // reviewed draft is, citing a `confirmed` source with no quote.
+  const ownWords = input.said !== undefined;
+  const sourceTrust: TrustTier = drafted?.sourceTrust ?? (ownWords ? "stated" : "confirmed");
   if (input.kind === "procedure") {
     throw new ToolError(
       "refused",
@@ -203,13 +209,13 @@ export async function commitRemember(
       why: input.why ?? null,
       howToApply: input.howToApply ?? null,
       importance: input.importance,
-      trust: drafted?.trust ?? "stated",
+      trust: drafted?.trust ?? (ownWords ? "stated" : "confirmed"),
       tags: input.tags,
       refs,
       sources: [
         drafted
           ? { source: drafted.citation.source, quote: capQuote(drafted.citation.quote) }
-          : statedSource(ctx, input.said ?? input.body),
+          : ownerSource(ctx, input.said),
       ],
     },
     { actor: ctx.actor, at: ctx.now },

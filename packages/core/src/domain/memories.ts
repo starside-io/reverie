@@ -16,7 +16,7 @@ import {
   type ParsedMemoryCreate,
 } from "../schemas/memory.js";
 import {
-  memorySourceInputSchema,
+  quotedSourceInputSchema,
   type MemorySourceInput,
   type ParsedMemorySource,
 } from "../schemas/source.js";
@@ -318,7 +318,7 @@ export async function addSource(
   input: MemorySourceInput,
   options: MutationOptions,
 ): Promise<AddSourceResult> {
-  const entry = parseInput(memorySourceInputSchema, input);
+  const entry = parseInput(quotedSourceInputSchema, input);
   return atomic(db, async (tx) => {
     const row = await loadMemory(tx, memory);
     if (row.state === "superseded") {

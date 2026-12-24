@@ -47,7 +47,7 @@ describe("memory.add_source", () => {
   });
 
   it("defaults to the owner's words in this session", async () => {
-    const first = await remember(host, { body: "Deploys go out on Thursdays." });
+    const first = await remember(host, { body: "Deploys go out on Thursdays.", said: "deploys go out on Thursdays" });
     const result = await addSource({ call: first.memory.call, quote: "yes, still Thursdays" });
     // The same session and day: the same Source, already cited.
     expect(result.added).toBe(false);

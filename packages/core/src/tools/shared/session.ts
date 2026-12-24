@@ -1,6 +1,6 @@
 import { dayKey } from "../../schemas/common.js";
 import type { MemoryScope } from "../../schemas/enums.js";
-import { QUOTE_MAX_LENGTH, type MemorySourceInput } from "../../schemas/source.js";
+import { NO_QUOTE, QUOTE_MAX_LENGTH, type MemorySourceInput } from "../../schemas/source.js";
 import { ToolError, type ToolContext } from "../registry.js";
 
 /**
@@ -22,6 +22,35 @@ export function statedSource(ctx: ToolContext, statedText: string): MemorySource
     },
     quote: capQuote(statedText),
   };
+}
+
+/**
+ * The source of a direct-door memory whose body the assistant wrote, with no
+ * `said` to cite: the same conversation Source as statedSource, but at trust
+ * `confirmed` (the assistant's wording, confirmed by the owner asking, as a
+ * draft is confirmed in review; `inferred` would bar it from the core block)
+ * and with NO_QUOTE. The body is never cut into a quote: a summary is not
+ * the owner's words, and a view shows the quote as null.
+ */
+export function unquotedSource(ctx: ToolContext): MemorySourceInput {
+  return {
+    source: {
+      kind: "conversation",
+      label: `session of ${dayKey(ctx.now)}`,
+      ...(ctx.session.id ? { uri: `session:${ctx.session.id}` } : {}),
+      occurredAt: ctx.now,
+      trust: "confirmed",
+    },
+    quote: NO_QUOTE,
+  };
+}
+
+/**
+ * The direct door's citation: the owner's words when `said` carries them,
+ * else a source with no quote. See statedSource and unquotedSource.
+ */
+export function ownerSource(ctx: ToolContext, said: string | undefined): MemorySourceInput {
+  return said !== undefined && said.trim().length > 0 ? statedSource(ctx, said) : unquotedSource(ctx);
 }
 
 /**

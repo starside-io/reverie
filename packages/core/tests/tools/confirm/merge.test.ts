@@ -28,6 +28,7 @@ describe("memory.merge", () => {
       shelf: "LIF/GTH",
       occurredOn: "2026-12-24",
       body: "Hosted Christmas at home.",
+      said: "Hosted Christmas at home.",
       tags: ["christmas"],
       attendees: ["Jane Doe"],
     });

@@ -22,6 +22,7 @@ describe("memory.sources", () => {
       shelf: "LIF/GTH",
       occurredOn: "2026-12-24",
       body: "Hosted Christmas. The oven died, so we ordered pizza.",
+      said: "Hosted Christmas. The oven died, so we ordered pizza.",
     });
     const result = await host.invoke<SourcesResult>("memory.sources", { call: written.memory.call });
     expect(result.call).toBe(written.memory.call);

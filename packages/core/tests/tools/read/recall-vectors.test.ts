@@ -48,7 +48,7 @@ describe("recall with vectors", () => {
       },
     };
     const remember = async (input: Record<string, unknown>) =>
-      (await host.invoke<RememberResult>("memory.remember", { kind: "fact", shelf: "LIF/HOM", ...input })).memory;
+      (await host.invoke<RememberResult>("memory.remember", { kind: "fact", shelf: "LIF/HOM", said: input["body"], ...input })).memory;
     const a = await remember({ title: "Kettle alpha", body: "The kettle descaler is under the sink, next to the kettle filter." });
     const b = await remember({ title: "Lamp beta", body: "The reading lamp bulb is the same size as the kettle light." });
     const c = await remember({ title: "Gamma rug", body: "Jane Doe gave us the blue rug for the hall.", shelf: "LIF/GTH" });
