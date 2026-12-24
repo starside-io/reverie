@@ -20,7 +20,8 @@ import { Label } from "@/ui/label";
  *
  * memory.browse walks by call number, which sorts by section before day, so
  * a month is read whole (every page of browse { from, to }) and put in day
- * order here. A person filter reads memory.about instead, which matches a
+ * order here, newest first unless the owner picks oldest first (remembered in
+ * localStorage). A person filter reads memory.about instead, which matches a
  * module:// URI or a name kept unresolved, newest first, at most 200.
  */
 
@@ -39,11 +40,36 @@ function lastDay(month: string): string {
   return `${month}-${String(day).padStart(2, "0")}`;
 }
 
-/** Day order across shelves; within a day, call number order. */
-export function onOneAxis<T extends { occurredOn: string; call: string }>(items: readonly T[]): T[] {
-  return [...items].sort((a, b) =>
-    a.occurredOn < b.occurredOn ? -1 : a.occurredOn > b.occurredOn ? 1 : a.call < b.call ? -1 : a.call > b.call ? 1 : 0,
+export type TimelineOrder = "newest" | "oldest";
+
+/** Where the order the owner picked is kept. */
+export const ORDER_KEY = "reverie.timeline.order";
+
+export function readOrder(): TimelineOrder {
+  try {
+    return window.localStorage.getItem(ORDER_KEY) === "oldest" ? "oldest" : "newest";
+  } catch {
+    return "newest";
+  }
+}
+
+function saveOrder(order: TimelineOrder): void {
+  try {
+    window.localStorage.setItem(ORDER_KEY, order);
+  } catch {
+    // Kept for this page only.
+  }
+}
+
+/**
+ * Newest day first across shelves, down to the first of the month; within a
+ * day, the latest call number first. Oldest first is the same, the other way.
+ */
+export function onOneAxis<T extends { occurredOn: string; call: string }>(items: readonly T[], order: TimelineOrder = "newest"): T[] {
+  const newest = [...items].sort((a, b) =>
+    a.occurredOn > b.occurredOn ? -1 : a.occurredOn < b.occurredOn ? 1 : a.call > b.call ? -1 : a.call < b.call ? 1 : 0,
   );
+  return order === "newest" ? newest : newest.reverse();
 }
 
 export function Timeline() {
@@ -52,6 +78,7 @@ export function Timeline() {
   const [tag, setTag] = useState("");
   const [person, setPerson] = useState("");
   const [asked, setAsked] = useState("");
+  const [order, setOrder] = useState<TimelineOrder>(readOrder);
   const [items, setItems] = useState<EntryView[] | null>(null);
   const [truncated, setTruncated] = useState(false);
   const [error, setError] = useState<RpcError | undefined>(undefined);
@@ -92,7 +119,7 @@ export function Timeline() {
     load()
       .then((answer) => {
         if (!live) return;
-        setItems(onOneAxis(answer.items));
+        setItems(answer.items);
         setTruncated(answer.truncated);
       })
       .catch((caught: unknown) => {
@@ -122,6 +149,19 @@ export function Timeline() {
           <Button variant="ghost" size="icon" aria-label="Next month" onClick={() => setMonth(shiftMonth(month, 1))}>
             <ChevronRight aria-hidden />
           </Button>
+          <NativeSelect
+            aria-label="Order"
+            value={order}
+            onChange={(event) => {
+              const next = event.target.value === "oldest" ? "oldest" : "newest";
+              setOrder(next);
+              saveOrder(next);
+            }}
+            className="ml-1 w-36"
+          >
+            <option value="newest">Newest first</option>
+            <option value="oldest">Oldest first</option>
+          </NativeSelect>
         </div>
         <div className="grid gap-1.5">
           <Label htmlFor="timeline-tag">Tag</Label>
@@ -177,7 +217,7 @@ export function Timeline() {
       {error ? <Failure error={error} /> : null}
       {!items && !error ? <Loading lines={4} /> : null}
       {items && items.length === 0 ? <EmptyState size="sm" title="Nothing that month" /> : null}
-      {items && items.length > 0 ? <EntryList items={items} showShelf /> : null}
+      {items && items.length > 0 ? <EntryList items={onOneAxis(items, order)} showShelf /> : null}
       {truncated ? (
         <p className="text-muted-foreground text-sm">
           {asked

@@ -350,7 +350,7 @@ describe("the Ollama provider, against a fake local server", () => {
 
   it("queues what a good answer drafts, for review, through the same path as memory_propose_draft", async () => {
     const { fake, outcomes, ready, pending, sessionId } = await ollamaWorld(GOOD);
-    expect(outcomes).toEqual([{ session: sessionId, outcome: "drafted", queued: 1 }]);
+    expect(outcomes).toEqual([{ session: sessionId, outcome: "drafted", queued: 1, costUsd: 0 }]);
     expect(pending).toHaveLength(1);
     expect(pending[0]!.state).toBe("pending");
     expect(ready).not.toContain(sessionId);
@@ -371,7 +371,7 @@ describe("the Ollama provider, against a fake local server", () => {
 
   it("queues nothing for an empty answer, and the session keeps waiting", async () => {
     const { outcomes, ready, pending, sessionId } = await ollamaWorld("");
-    expect(outcomes).toEqual([{ session: sessionId, outcome: "empty", queued: 0, reason: "The model gave an empty answer." }]);
+    expect(outcomes).toEqual([{ session: sessionId, outcome: "empty", queued: 0, reason: "The model gave an empty answer.", costUsd: 0 }]);
     expect(pending).toEqual([]);
     expect(ready).toContain(sessionId);
   });
@@ -379,7 +379,7 @@ describe("the Ollama provider, against a fake local server", () => {
   it("queues nothing for an answer that is not the draft the schema asks for", async () => {
     for (const content of ["Sure! Here are the memories I found.", JSON.stringify({ memories: [] }), JSON.stringify({ candidates: [{ kind: "rumour" }] })]) {
       const { outcomes, ready, pending, sessionId } = await ollamaWorld(content);
-      expect(outcomes).toEqual([{ session: sessionId, outcome: "invalid", queued: 0, reason: "The model's answer was not the draft asked for." }]);
+      expect(outcomes).toEqual([{ session: sessionId, outcome: "invalid", queued: 0, reason: "The model's answer was not the draft asked for.", costUsd: 0 }]);
       expect(pending).toEqual([]);
       expect(ready).toContain(sessionId);
     }
@@ -387,7 +387,7 @@ describe("the Ollama provider, against a fake local server", () => {
 
   it("takes zero candidates as a valid answer: nothing queued, and the session stops waiting", async () => {
     const { outcomes, ready, pending, sessionId } = await ollamaWorld(JSON.stringify({ candidates: [], questions: [] }));
-    expect(outcomes).toEqual([{ session: sessionId, outcome: "nothing", queued: 0 }]);
+    expect(outcomes).toEqual([{ session: sessionId, outcome: "nothing", queued: 0, costUsd: 0 }]);
     expect(pending).toEqual([]);
     expect(ready).not.toContain(sessionId);
   });
@@ -407,7 +407,7 @@ describe("the Ollama provider, against a fake local server", () => {
         return new Response("{}");
       }) as typeof fetch },
     );
-    expect(outcomes).toEqual([{ session: setup.sessionId, outcome: "failed:provider", queued: 0, reason: expect.stringContaining("models.example.test") }]);
+    expect(outcomes).toEqual([{ session: setup.sessionId, outcome: "failed:provider", queued: 0, reason: expect.stringContaining("models.example.test"), costUsd: 0 }]);
     expect(fetched).toBe(0);
   });
 });

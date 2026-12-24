@@ -292,13 +292,20 @@ function SourcesCard({ call }: { call: string }) {
               {source.citedBy > 1 ? `, cited by ${source.citedBy} memories` : ""}
             </p>
             {source.uri ? <p className="text-muted-foreground font-mono text-xs break-all">{source.uri}</p> : null}
-            <blockquote className="border-border mt-1 border-l-2 pl-3 italic">{source.quote}</blockquote>
+            {source.quote ? (
+              <blockquote className="border-border mt-1 border-l-2 pl-3 italic">{source.quote}</blockquote>
+            ) : (
+              <p className="text-muted-foreground mt-1">{NO_QUOTE_TEXT}</p>
+            )}
           </li>
         ))}
       </ul>
     </SectionCard>
   );
 }
+
+/** What a source that holds none of the owner's words says in place of a quote. */
+export const NO_QUOTE_TEXT = "No quote: written from docs or a summary, not the owner's words.";
 
 function HistoryCard({ call }: { call: string }) {
   const history = useRpc<HistoryResult>("memory.history", { call });

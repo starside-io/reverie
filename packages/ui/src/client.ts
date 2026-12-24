@@ -21,6 +21,13 @@
  * dream (/host/projects) and Dream all (/host/dream/all). Lifted from
  * Fellowship's client.ts. Their writes are JSON posts, as /rpc is. Delete runs memory.set_projects through the
  * same registry, with confirmedByUser set by the owner's click.
+ *
+ * Review's bulk actions post many decisions at once to /host/review/bulk,
+ * which runs memory.decide for each, as the single route does. The Front
+ * desk's duplicate sweep reads /host/duplicates and merges through
+ * /host/duplicates/merge (memory.merge, once per memory folded in). The rail
+ * and Settings read /host/version and can ask /host/restart to restart the
+ * host so it loads a newer version.
  */
 
 export type ToolErrorCode =
@@ -114,7 +121,38 @@ export interface DecisionAnswer {
   committed?: string | null;
 }
 
+/** One decision of a bulk request, as the host answers it. */
+export type BulkDecisionResult =
+  | { id: string; decision: "confirm" | "reject"; ok: true; committed: string | null }
+  | { id: string; decision: "confirm" | "reject"; ok: false; error: { code: string; message: string } };
+
+export interface BulkDecisionAnswer {
+  ok: boolean;
+  confirmed: number;
+  rejected: number;
+  refused: number;
+  results: BulkDecisionResult[];
+  /** When the request itself failed. */
+  message?: string;
+}
+
 export const host = {
+  /**
+   * Many yeses and noes at once. The host decides each in turn, goes on past
+   * a refusal, and answers for every id.
+   */
+  async decideMany(decisions: Array<{ id: string; decision: "confirm" | "reject" }>): Promise<BulkDecisionAnswer> {
+    const empty = { ok: false, confirmed: 0, rejected: 0, refused: 0, results: [] };
+    let answer: { status: number; body: BulkDecisionAnswer | null };
+    try {
+      answer = await hostPost<BulkDecisionAnswer>("/host/review/bulk", { decisions });
+    } catch (error) {
+      return { ...empty, message: `Could not reach the host. Is it running? (${error instanceof Error ? error.message : String(error)})` };
+    }
+    if (answer.status !== 200 || !answer.body) return { ...empty, message: hostError(answer.body, answer.status) };
+    return answer.body;
+  },
+
   /**
    * The owner's yes or no to one whole proposal. Confirming runs the tool the
    * proposal names; a refusal leaves the proposal pending and says why.
@@ -176,6 +214,8 @@ export interface InstallResult {
   message: string;
   output: string;
   command: string | null;
+  /** True when the host restarts itself now to load the new version. */
+  restarting?: boolean;
 }
 
 export interface AppInstallResult {
@@ -304,6 +344,18 @@ export interface ProjectDreamRun {
   failed?: number;
   /** Why the last of those failed, in words. */
   lastFailure?: string | null;
+  /** What the sessions read cost, in US dollars. Older hosts leave it out. */
+  costUsd?: number;
+}
+
+/** What a dream is expected to cost, before it runs. */
+export interface DreamEstimate {
+  /** Ollama: on this machine, no cost. */
+  local: boolean;
+  perSessionUsd: number;
+  totalUsd: number;
+  /** Past runs the average is taken over; 0 means a starting value. */
+  basedOn: number;
 }
 
 export interface ProjectDreamState {
@@ -320,6 +372,8 @@ export interface ProjectDreamPreview extends ProjectDreamState {
   problem: string | null;
   /** Sessions not dreamed yet, that a run would read. */
   sessions: number;
+  /** Older hosts leave it out. */
+  estimate?: DreamEstimate;
 }
 
 /** What Dream all would do, before the owner says yes. */
@@ -332,6 +386,8 @@ export interface AllDreamPreview extends ProjectDreamState {
   projects: number;
   /** Sessions not dreamed yet, across those projects. */
   sessions: number;
+  /** Older hosts leave it out. */
+  estimate?: DreamEstimate;
 }
 
 function hostError(body: unknown, status: number): string {
@@ -370,5 +426,96 @@ export const projects = {
     const answer = await hostPost<ProjectDreamState & { started: boolean; sessions: number; projects: number }>("/host/dream/all", {});
     if (!answer.body || (answer.status !== 200 && answer.status !== 202)) throw new Error(hostError(answer.body, answer.status));
     return answer.body;
+  },
+};
+
+/** Where the running host stands against what is installed. Mirrors VersionStatus in mini-host's version.ts. */
+export interface VersionStatus {
+  running: string;
+  onDisk: string | null;
+  plugin: string | null;
+  behind: boolean;
+  restartLoadsNewer: boolean;
+  restart: { supported: boolean; how: string };
+}
+
+export const version = {
+  status: () => hostGet<VersionStatus>("/host/version"),
+
+  /** Asks the host to restart. The answer says whether it will, or what to do by hand. */
+  async restart(): Promise<{ ok: boolean; message?: string }> {
+    const answer = await hostPost<{ ok?: boolean; message?: string }>("/host/restart", {});
+    if (answer.status === 202 && answer.body?.ok) return { ok: true };
+    return { ok: false, message: answer.body?.message ?? `The host answered ${answer.status}` };
+  },
+
+  /** The pid of the host answering now, or null when none answers. */
+  async pid(): Promise<number | null> {
+    try {
+      const response = await fetch(`${BASE}/health`);
+      if (!response.ok) return null;
+      const body = (await response.json()) as { pid?: unknown };
+      return typeof body.pid === "number" ? body.pid : null;
+    } catch {
+      return null;
+    }
+  },
+};
+
+/** One memory in a duplicate group. Mirrors DuplicateMember in mini-host's duplicates.ts. */
+export interface DuplicateMember {
+  id: string;
+  call: string;
+  title: string;
+  excerpt: string;
+  kind: string;
+  occurredOn: string;
+  createdAt: string;
+  length: number;
+  sources: number;
+}
+
+export interface DuplicateGroup {
+  key: string;
+  shelf: string;
+  scope: string;
+  scopeRef: string | null;
+  keep: string;
+  similarity: number;
+  members: DuplicateMember[];
+}
+
+export interface DuplicateSweep {
+  groups: DuplicateGroup[];
+  scanned: number;
+  truncated: boolean;
+}
+
+export interface MergeAnswer {
+  ok: boolean;
+  kept: string;
+  results: Array<{ call: string; ok: boolean; error?: { code: string; message: string } }>;
+}
+
+export const duplicates = {
+  find(options: { shelf?: string; project?: string } = {}): Promise<DuplicateSweep> {
+    const query = new URLSearchParams();
+    if (options.shelf) query.set("shelf", options.shelf);
+    if (options.project) query.set("project", options.project);
+    const text = query.toString();
+    return hostGet<DuplicateSweep>(`/host/duplicates${text ? `?${text}` : ""}`);
+  },
+
+  /** Folds every call in absorb into keep, through memory.merge, one at a time. */
+  async merge(keep: string, absorb: string[]): Promise<MergeAnswer> {
+    const answer = await hostPost<MergeAnswer>("/host/duplicates/merge", { keep, absorb });
+    if (!answer.body || !Array.isArray(answer.body.results)) throw new Error(hostError(answer.body, answer.status));
+    return answer.body;
+  },
+
+  /** Remembers that these memories are not duplicates of one another. */
+  async dismiss(ids: string[]): Promise<void> {
+    const answer = await hostPost<{ ok?: boolean }>("/host/duplicates/dismiss", { ids });
+    if (answer.status !== 200 || !answer.body?.ok) throw new Error(hostError(answer.body, answer.status));
   },
 };

@@ -165,7 +165,15 @@ export function createMcpServer(host: MiniHost, options: McpServerOptions = {}):
   }));
 
   const staleness = options.staleness ?? (() => staleServer());
-  server.setRequestHandler(CallToolRequestSchema, async (request) => withNotice(await callTool(request), staleness));
+  // Said once per server process: on the first answer that finds it stale.
+  let noticed = false;
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const result = await callTool(request);
+    if (noticed) return result;
+    const withIt = withNotice(result, staleness);
+    if (withIt !== result) noticed = true;
+    return withIt;
+  });
 
   async function callTool(request: { params: { name: string; arguments?: Record<string, unknown> } }): Promise<ToolResult> {
     const hostTool = hostTools.find((entry) => entry.name === request.params.name);
@@ -197,9 +205,11 @@ export function createMcpServer(host: MiniHost, options: McpServerOptions = {}):
 
 /**
  * A server never reloads its code: an update leaves it on the version it
- * started with until the app that started it quits for good. So every answer
- * from one older than what is on disk carries a notice, and the assistant can
- * tell the owner to restart. A check that fails says nothing.
+ * started with until the app that started it quits for good. So the first
+ * answer from one older than what is on disk carries a notice, and the
+ * assistant can tell the owner to restart. Only the first: the assistant has
+ * been told, and repeating it on every call is noise. A check that fails
+ * says nothing.
  */
 function withNotice(result: ToolResult, staleness: () => StaleServer | null): ToolResult {
   let stale: StaleServer | null = null;

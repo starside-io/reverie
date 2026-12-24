@@ -104,7 +104,8 @@ export interface MemoryView {
     label: string;
     uri: string | null;
     trust: TrustTier;
-    quote: string;
+    /** Null when the owner's words were not given: written from docs or a summary (trust confirmed). */
+    quote: string | null;
   }>;
   aliases: string[];
 }
@@ -128,7 +129,8 @@ export interface SourcesResult {
     trust: TrustTier;
     occurredAt: string | null;
     createdAt: string;
-    quote: string;
+    /** Null when the owner's words were not given: written from docs or a summary (trust confirmed). */
+    quote: string | null;
     citedBy: number;
   }>;
 }

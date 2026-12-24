@@ -8,7 +8,12 @@ import { tools as coreTools } from "@reverie/core";
 
 import {
   CLAUDE_SIGNED_OUT,
+  DEFAULT_SESSION_COST_USD,
   DREAM_REASON_MAX,
+  averageSessionCost,
+  claudeAnswerView,
+  claudeDreamArgs,
+  parseClaudeJson,
   PROJECT_DREAM_KEY,
   claudeDreamPrompt,
   claudeFailureReason,
@@ -840,5 +845,93 @@ describe("Dream all", () => {
     });
     expect(await host.silo.project.count({ where: { slug: "elmwood-garden" } })).toBe(1);
     expect((await app.request("/host/projects/maple-street/delete", { ...JSON_POST, body: "{}" })).status).toBe(200);
+  });
+});
+
+/** What claude -p --output-format json prints: one object with the answer and the cost. */
+function jsonAnswer(result: string, cost: number, extra: Record<string, unknown> = {}): string {
+  return JSON.stringify({ type: "result", subtype: "success", is_error: false, result, total_cost_usd: cost, session_id: "x", ...extra });
+}
+
+describe("what a dream costs", () => {
+  it("runs claude with --output-format json", () => {
+    const args = claudeDreamArgs("a1000000-0000-4000-8000-000000000001", "run-1");
+    expect(args.slice(args.indexOf("--output-format"), args.indexOf("--output-format") + 2)).toEqual(["--output-format", "json"]);
+  });
+
+  it("reads the answer and total_cost_usd from the JSON, and leaves text it cannot parse alone", () => {
+    expect(parseClaudeJson(jsonAnswer("Queued 2 drafts.", 0.42))).toEqual({ result: "Queued 2 drafts.", costUsd: 0.42 });
+    expect(parseClaudeJson("Queued 2 drafts.")).toBeNull();
+    expect(parseClaudeJson('{"result": "cut sh')).toBeNull();
+    expect(parseClaudeJson(JSON.stringify({ result: "No cost said." }))).toEqual({ result: "No cost said.", costUsd: null });
+
+    const stdout = jsonAnswer("I stopped: the page was saved to a file I cannot read.", 0.31);
+    const { view, costUsd } = claudeAnswerView({ code: 0, stdout, output: `${stdout}\nwarning on stderr` });
+    expect(costUsd).toBe(0.31);
+    expect(view.stdout).toBe("I stopped: the page was saved to a file I cannot read.");
+    expect(view.output).toBe("I stopped: the page was saved to a file I cannot read.\nwarning on stderr");
+  });
+
+  it("keeps the readable reason rules on the JSON answer: a sign-in failure is said as one", async () => {
+    const { host, projectsDir } = await world();
+    const runClaude: ClaudeRunner = async () => {
+      const stdout = jsonAnswer("Invalid API key. Please run /login", 0, { is_error: true });
+      return { code: 1, stdout, output: stdout };
+    };
+    const result = await runProjectDream(host, "elmwood-garden", { projectsDir, claudePath: "/stub/claude", runClaude, alive: () => true });
+    expect(result).toMatchObject({ ran: true, lastFailure: CLAUDE_SIGNED_OUT });
+  });
+
+  it("adds each session's cost to the run record and to its ledger entry", async () => {
+    const { host, projectsDir } = await world();
+    const costs: Record<string, number> = {
+      "a1000000-0000-4000-8000-000000000001": 0.5,
+      "a1000000-0000-4000-8000-000000000002": 1.25,
+    };
+    const runClaude: ClaudeRunner = async (_claude, args) => {
+      const session = promptSession(args);
+      host.store.propose({ tool: "memory.remember", payload: { invented: true }, summary: "Invented draft" });
+      await coreTools.shared.clearReadyForExtraction(host.ports, session);
+      const stdout = jsonAnswer("Queued 1 draft.", costs[session] ?? 0);
+      return { code: 0, stdout, output: stdout };
+    };
+    const result = await runProjectDream(host, "elmwood-garden", { projectsDir, claudePath: "/stub/claude", runClaude, alive: () => true });
+    expect(result).toMatchObject({ ran: true, queued: 2, costUsd: 1.75 });
+    expect(readProjectDream(host.store).run).toMatchObject({ done: 3, queued: 2, costUsd: 1.75 });
+    const ledger = readDreamLedger(host.store);
+    expect(ledger["a1000000-0000-4000-8000-000000000001"]).toMatchObject({ outcome: "drafted", costUsd: 0.5 });
+    expect(ledger["a1000000-0000-4000-8000-000000000002"]).toMatchObject({ outcome: "drafted", costUsd: 1.25 });
+    // The short session never reached claude, so it cost nothing and says nothing.
+    expect(ledger["a1000000-0000-4000-8000-000000000003"]?.costUsd).toBeUndefined();
+    expect(averageSessionCost(ledger)).toEqual({ perSessionUsd: 0.875, basedOn: 2 });
+  });
+
+  it("averages past costs for the estimate, with a starting value before any", () => {
+    expect(averageSessionCost({})).toEqual({ perSessionUsd: DEFAULT_SESSION_COST_USD, basedOn: 0 });
+    expect(DEFAULT_SESSION_COST_USD).toBe(0.65);
+    expect(
+      averageSessionCost({
+        a: { at: "2026-01-01T00:00:00.000Z", outcome: "drafted", costUsd: 1 },
+        b: { at: "2026-01-02T00:00:00.000Z", outcome: "nothing", costUsd: 2 },
+        c: { at: "2026-01-03T00:00:00.000Z", outcome: "skipped:short" },
+      }),
+    ).toEqual({ perSessionUsd: 1.5, basedOn: 2 });
+  });
+
+  it("shows the estimate before a dream and before Dream all: sessions times the average, local for Ollama", async () => {
+    const { host, projectsDir } = await world();
+    const app = createApp(host, { projectDream: { projectsDir, claudePath: "/stub/claude" } });
+    expect(await (await app.request("/host/projects/elmwood-garden/dream")).json()).toMatchObject({
+      sessions: 3,
+      estimate: { local: false, perSessionUsd: 0.65, basedOn: 0, totalUsd: expect.closeTo(1.95, 6) },
+    });
+    recordDream(host.store, "older-session", "drafted", new Date(), { via: "project", costUsd: 2 });
+    const all = (await (await app.request("/host/dream/all")).json()) as { sessions: number; estimate: Record<string, unknown> };
+    expect(all.estimate).toMatchObject({ local: false, perSessionUsd: 2, basedOn: 1, totalUsd: all.sessions * 2 });
+
+    host.store.writeSetting("dream.provider", "ollama");
+    expect(await (await app.request("/host/projects/elmwood-garden/dream")).json()).toMatchObject({
+      estimate: { local: true, perSessionUsd: 0, totalUsd: 0 },
+    });
   });
 });

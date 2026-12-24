@@ -1,5 +1,6 @@
 import { useState } from "react";
 
+import { DuplicatesCard } from "@/app/components/duplicates";
 import { CallNumber, ShelfSelect } from "@/app/components/fields";
 import { PageHeader } from "@/app/components/page-header";
 import { Failure, Loading } from "@/app/components/states";
@@ -11,6 +12,7 @@ import type {
   BrowseResult,
   ConflictsResult,
   EntryView,
+  ProjectsResult,
   ReviewResult,
   SectionEntry,
   ShelvesResult,
@@ -26,6 +28,7 @@ import { Button } from "@/ui/button";
  *   occasions, names         memory.review's frontDesk
  *   stale                    memory.stale, "Still true" is memory.touch
  *   conflicts                memory.conflicts
+ *   duplicates               GET /host/duplicates, merged with memory.merge (DuplicatesCard)
  */
 
 export const RETURNS = "DSK/RET";
@@ -36,6 +39,7 @@ export function FrontDesk() {
   const review = useRpc<ReviewResult>("memory.review", { state: "pending" });
   const stale = useRpc<StaleResult>("memory.stale", { limit: 50 });
   const conflicts = useRpc<ConflictsResult>("memory.conflicts", { limit: 50 });
+  const projects = useRpc<ProjectsResult>("memory.projects");
   const onLink = useLinkHandler();
   const desk = review.data?.frontDesk;
   const sections = (shelves.data?.sections ?? []).map((section) => ({
@@ -62,6 +66,8 @@ export function FrontDesk() {
           ))}
         </ul>
       </SectionCard>
+
+      <DuplicatesCard sections={shelves.data?.sections ?? []} projects={projects.data?.projects ?? []} />
 
       <div className="grid gap-6 lg:grid-cols-2">
         <SectionCard title="Occasions with no story yet" description="Logged in the people module, told by no memory here.">

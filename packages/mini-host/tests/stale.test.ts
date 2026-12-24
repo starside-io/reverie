@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
 
 import { createMcpServer, type McpServerOptions } from "../src/mcp.js";
 import type { MiniHost } from "../src/host.js";
-import { staleNotice, staleServer } from "../src/version.js";
+import { staleNotice, staleServer, versionStatus } from "../src/version.js";
 import { throwawayHost } from "./harness.js";
 
 /**
@@ -100,8 +100,41 @@ function texts(result: unknown): string[] {
   return ((result as { content?: Array<{ text: string }> }).content ?? []).map((entry) => entry.text);
 }
 
+describe("versionStatus", () => {
+  it("is not behind when nothing newer is anywhere", () => {
+    const packageUrl = packageAt(mkdtempSync(join(tmpdir(), "reverie-pkg-")), "0.0.8");
+    expect(versionStatus({ running: "0.0.8", packageUrl, env: claudeWith("0.0.8").env })).toEqual({
+      running: "0.0.8",
+      onDisk: "0.0.8",
+      plugin: "0.0.8",
+      behind: false,
+      restartLoadsNewer: false,
+    });
+  });
+
+  it("counts the plugin record wherever the host runs from, and says a restart would not load it", () => {
+    const packageUrl = packageAt(mkdtempSync(join(tmpdir(), "reverie-pkg-")), "0.0.7");
+    expect(versionStatus({ running: "0.0.7", packageUrl, env: claudeWith("0.0.9").env })).toMatchObject({
+      plugin: "0.0.9",
+      behind: true,
+      restartLoadsNewer: false,
+    });
+  });
+
+  it("says a restart loads newer files on disk", () => {
+    const packageUrl = packageAt(mkdtempSync(join(tmpdir(), "reverie-pkg-")), "0.0.9");
+    const env = { CLAUDE_CONFIG_DIR: mkdtempSync(join(tmpdir(), "reverie-claude-")) };
+    expect(versionStatus({ running: "0.0.7", packageUrl, env })).toMatchObject({
+      onDisk: "0.0.9",
+      plugin: null,
+      behind: true,
+      restartLoadsNewer: true,
+    });
+  });
+});
+
 describe("the MCP server's answers", () => {
-  it("say in every answer when a newer version is on disk", async () => {
+  it("say it once, on the first answer, when a newer version is on disk", async () => {
     const host = await throwawayHost();
     const { client, close } = await connect(host, { staleness: () => ({ running: "0.0.1", installed: "0.0.2" }) });
     try {
@@ -111,10 +144,27 @@ describe("the MCP server's answers", () => {
       expect(stats[1]).toContain("Cmd+Q");
 
       const app = texts(await client.callTool({ name: "app_status", arguments: {} }));
-      expect(app.at(-1)).toContain("0.0.2 is installed");
+      expect(app).toHaveLength(1);
+      expect(app.join("\n")).not.toContain("0.0.2 is installed");
 
+      const again = texts(await client.callTool({ name: "memory_stats", arguments: {} }));
+      expect(again).toHaveLength(1);
+    } finally {
+      await close();
+      await host.close();
+    }
+  });
+
+  it("say it on the first answer that finds the server stale, even when earlier ones did not", async () => {
+    const host = await throwawayHost();
+    let stale = false;
+    const { client, close } = await connect(host, { staleness: () => (stale ? { running: "0.0.1", installed: "0.0.2" } : null) });
+    try {
+      expect(texts(await client.callTool({ name: "memory_stats", arguments: {} }))).toHaveLength(1);
+      stale = true;
       const unknown = texts(await client.callTool({ name: "memory_nothing", arguments: {} }));
       expect(unknown.at(-1)).toContain("0.0.2 is installed");
+      expect(texts(await client.callTool({ name: "memory_stats", arguments: {} }))).toHaveLength(1);
     } finally {
       await close();
       await host.close();

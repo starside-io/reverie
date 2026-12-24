@@ -5,6 +5,7 @@ import {
   dream,
   projects as projectsHost,
   type AllDreamPreview,
+  type DreamEstimate,
   type DreamProvider,
   type DreamSettings,
   type ProjectDeleted,
@@ -14,6 +15,7 @@ import {
 } from "@/client";
 import { ConfirmDialog } from "@/app/components/confirm";
 import { DREAM_WARNING_LEAD } from "@/app/components/dream";
+import { ProjectMemories } from "@/app/components/project-memories";
 import { PageHeader } from "@/app/components/page-header";
 import { Failure, Loading } from "@/app/components/states";
 import { EmptyState } from "@/ds/empty-state";
@@ -26,7 +28,8 @@ import { Button } from "@/ui/button";
 /**
  * Projects: the registry memory.projects returns. Each project with its
  * repository, shelf (a link into the Library), tag, memory count and the
- * folders registered on this machine. Projects are made and changed in
+ * folders registered on this machine. The count opens the project's memories
+ * on its card, grouped by kind (ProjectMemories). Projects are made and changed in
  * /reverie:setup; here they can be deleted, one or several at once, each
  * delete behind a confirm that says what goes and what stays, and a
  * project's past Claude Code sessions can be dreamed, behind a confirm that
@@ -489,6 +492,28 @@ function providerText(preview: { provider: DreamProvider; ollamaModel: string | 
     : "Claude CLI, which sends the transcripts to Anthropic, as any Claude Code session does";
 }
 
+/** Dollars, to the cent. */
+export function usd(amount: number): string {
+  return `$${amount.toFixed(2)}`;
+}
+
+/** What a dream of `sessions` sessions will cost, before it runs: sessions times the average per session. */
+export function estimateText(estimate: DreamEstimate | undefined, sessions: number): string | null {
+  if (!estimate || sessions === 0) return null;
+  if (estimate.local) return "Cost: local, no cost.";
+  const basis =
+    estimate.basedOn === 0
+      ? "a starting guess until a dream records what it cost"
+      : `the average of the last ${plural(estimate.basedOn, "session", "sessions")} dreamed`;
+  return `Cost: about ${usd(estimate.totalUsd)}, ${plural(sessions, "session", "sessions")} at about ${usd(estimate.perSessionUsd)} each (${basis}).`;
+}
+
+/** What a finished run cost, as a sentence, or nothing when the host did not say. */
+function costText(run: ProjectDreamRun): string {
+  if (run.provider === "ollama") return " Local, no cost.";
+  return typeof run.costUsd === "number" ? ` Cost about ${usd(run.costUsd)}.` : "";
+}
+
 function DreamText({ name, preview }: { name: string; preview: ProjectDreamPreview | null }) {
   if (preview === null) return <p>Looking for the sessions of {name} on this machine.</p>;
   return (
@@ -501,6 +526,7 @@ function DreamText({ name, preview }: { name: string; preview: ProjectDreamPrevi
           ? `No session of ${name} is left to dream: every one in its folders was read before, or none is there.`
           : `${plural(preview.sessions, "session", "sessions")} of ${name} will be read, oldest first, one at a time. Sessions with nothing worth keeping are skipped.`}
       </p>
+      {estimateText(preview.estimate, preview.sessions) ? <p className="text-foreground">{estimateText(preview.estimate, preview.sessions)}</p> : null}
       {preview.problem ? <p className="text-negative">{preview.problem}</p> : null}
       {preview.active && preview.run ? <p className="text-negative">{holderText(preview.run)}</p> : null}
       <p>Drafts go to Review, and nothing is kept until you say yes there. This works whether auto dream is on or off.</p>
@@ -520,6 +546,7 @@ function DreamAllText({ preview }: { preview: AllDreamPreview | null }) {
           ? "No session is left to dream in any project: every one was read before, or none is there."
           : `${plural(preview.sessions, "session", "sessions")} across ${plural(preview.projects, "project", "projects")} will be read, project by project, each project's oldest first, one at a time. Sessions with nothing worth keeping are skipped.`}
       </p>
+      {estimateText(preview.estimate, preview.sessions) ? <p className="text-foreground">{estimateText(preview.estimate, preview.sessions)}</p> : null}
       <p>Sessions read before are not read again, so running it later picks up only the ones that are new or failed since.</p>
       {preview.problem ? <p className="text-negative">{preview.problem}</p> : null}
       {preview.active && preview.run ? <p className="text-negative">{holderText(preview.run)}</p> : null}
@@ -557,7 +584,7 @@ function runText(run: ProjectDreamRun, active: boolean): string {
   }
   if (run.finishedAt === null) return `The last dream stopped after ${run.done} of ${run.total} sessions.`;
   if (run.done === 0 && run.error) return `The dream did not run: ${run.error}`;
-  const read = `Read ${plural(run.done, "session", "sessions")}: ${plural(run.queued, "draft", "drafts")} in Review.`;
+  const read = `Read ${plural(run.done, "session", "sessions")}: ${plural(run.queued, "draft", "drafts")} in Review.${costText(run)}`;
   // A stop for the same reason the last session failed is said once, on the failure line.
   const why = run.error && run.error !== run.lastFailure ? run.error : null;
   if (run.done < run.total) return `${read} It stopped after ${run.done} of ${run.total}${why ? `: ${why}` : "."}`;
@@ -575,7 +602,7 @@ function allRunText(run: ProjectDreamRun, active: boolean, name: string): string
   }
   if (run.finishedAt === null) return `The last Dream all stopped after ${run.done} of ${run.total} sessions.`;
   if (run.done === 0 && run.error) return `Dream all did not run: ${run.error}`;
-  const read = `Dream all read ${plural(run.done, "session", "sessions")} ${across}: ${plural(run.queued, "draft", "drafts")} in Review.`;
+  const read = `Dream all read ${plural(run.done, "session", "sessions")} ${across}: ${plural(run.queued, "draft", "drafts")} in Review.${costText(run)}`;
   const why = run.error && run.error !== run.lastFailure ? run.error : null;
   if (run.done < run.total) return `${read} It stopped after ${run.done} of ${run.total}${why ? `: ${why}` : "."}`;
   return why ? `${read} ${why}` : read;
@@ -622,6 +649,7 @@ function ProjectCard({
   onDismissRun: () => void;
 }) {
   const failure = run && !runActive ? failureText(run) : null;
+  const [showMemories, setShowMemories] = useState(false);
   return (
     <SectionCard
       title={
@@ -674,7 +702,21 @@ function ProjectCard({
         <dd>{project.tag ? `#${project.tag}` : "None."}</dd>
 
         <dt className="text-muted-foreground">Memories</dt>
-        <dd className="tabular-nums">{project.memoryCount}</dd>
+        <dd>
+          {project.memoryCount > 0 ? (
+            <button
+              type="button"
+              className="tabular-nums underline underline-offset-2"
+              aria-expanded={showMemories}
+              aria-label={`${showMemories ? "Hide" : "Show"} the ${project.memoryCount} memories of ${project.name}`}
+              onClick={() => setShowMemories((open) => !open)}
+            >
+              {project.memoryCount}, {showMemories ? "hide" : "show"}
+            </button>
+          ) : (
+            <span className="tabular-nums">0</span>
+          )}
+        </dd>
 
         <dt className="text-muted-foreground">Folders here</dt>
         <dd>
@@ -693,6 +735,11 @@ function ProjectCard({
           )}
         </dd>
       </dl>
+      {showMemories ? (
+        <div className="mt-4 border-t pt-3">
+          <ProjectMemories project={project} />
+        </div>
+      ) : null}
       {run ? (
         <div className="mt-3 space-y-1 text-sm" role="status">
           <p className="text-muted-foreground">{runText(run, runActive)}</p>

@@ -19,16 +19,23 @@ export class ToolRefusal {
 
 export interface FakeHost {
   calls: Array<{ tool: string; input: Record<string, unknown> }>;
+  /** Every call to a route in options.routes: "POST /host/duplicates/merge" and its body. */
+  routed: Array<{ route: string; body: unknown }>;
   decisions: Array<{ id: string; decision: string }>;
   callsTo(tool: string): Array<Record<string, unknown>>;
 }
 
 export function fakeHost(
   handlers: Record<string, Handler>,
-  options: { decide?: (id: string, decision: string) => { status: number; body: unknown } } = {},
+  options: {
+    decide?: (id: string, decision: string) => { status: number; body: unknown };
+    /** Other host routes, by method and path with its query: "GET /host/duplicates?shelf=LIF/GTH". */
+    routes?: Record<string, (body: unknown) => { status?: number; body: unknown }>;
+  } = {},
 ): FakeHost {
   const host: FakeHost = {
     calls: [],
+    routed: [],
     decisions: [],
     callsTo: (tool) => host.calls.filter((call) => call.tool === tool).map((call) => call.input),
   };
@@ -48,6 +55,27 @@ export function fakeHost(
           body: { ok: true, state: decision[2] === "confirm" ? "confirmed" : "discarded", committed: null },
         };
         return json(answer.body, answer.status);
+      }
+      const route = `${init?.method ?? "GET"} ${decodeURIComponent(url)}`;
+      const routed = options.routes?.[route];
+      if (routed) {
+        const sent = init?.body ? JSON.parse(String(init.body)) : undefined;
+        host.routed.push({ route, body: sent });
+        const answer = routed(sent);
+        return json(answer.body, answer.status ?? 200);
+      }
+      if (url === "/host/review/bulk") {
+        const { decisions } = JSON.parse(String(init?.body ?? "{}")) as { decisions: Array<{ id: string; decision: string }> };
+        const results = decisions.map(({ id, decision: chosen }) => {
+          host.decisions.push({ id, decision: chosen });
+          const answer = options.decide?.(id, chosen) ?? { status: 200, body: { ok: true, committed: null } };
+          const body = answer.body as { committed?: { call: string } | null; error?: { code: string; message: string } };
+          return answer.status === 200
+            ? { id, decision: chosen, ok: true, committed: body.committed?.call ?? null }
+            : { id, decision: chosen, ok: false, error: body.error ?? { code: "failed", message: "Refused" } };
+        });
+        const count = (chosen: string) => results.filter((entry) => entry.ok && entry.decision === chosen).length;
+        return json({ ok: true, confirmed: count("confirm"), rejected: count("reject"), refused: results.filter((entry) => !entry.ok).length, results });
       }
       if (url !== "/rpc") return json({ error: `No fake for ${url}` }, 404);
 

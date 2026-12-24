@@ -50,7 +50,12 @@ owner:
   names the project being read. Running it again reads only sessions new or
   failed since. A drafted memory is dated no later than the day
   its quote was said, taken from the transcript's timestamps, for either
-  provider.
+  provider. The claude provider runs with `--output-format json`, so each
+  run reports its `total_cost_usd`: it is kept on the session's ledger entry
+  and summed on the run (`costUsd`). The previews (`GET
+  /host/projects/<slug>/dream`, `GET /host/dream/all`) carry an `estimate`:
+  sessions times the average recorded cost per session, or 0.65 USD before
+  any run recorded one. Ollama runs locally and costs nothing.
 
 Embedders are separate: they reach a local endpoint on loopback only, as the
 README says.
@@ -75,6 +80,20 @@ prerelease or a draft, so neither is ever offered.
 The routes behind it sit under `/host`, behind the owner guard like the rest:
 `GET /host/updates`, and JSON posts to `/host/updates/check` (ask now, past the
 cache), `/host/updates/settings` and `/host/updates/install`.
+
+A host that runs an older version than the one installed says so in one line
+in the rail and on Settings (`GET /host/version`: the running version, the
+version its own files on disk now hold, and the plugin version Claude Code
+records). The MCP server says it once per process, on its first answer that
+finds itself stale. When the desktop shell started the host, it sets
+`REVERIE_SUPERVISOR=restart`, and the line has a Restart button: the JSON post
+`/host/restart` answers, then the host closes its files and exits with code
+75, and the shell starts it again on the same port from the app bundle as it
+is on disk now. The page waits for a new pid on `/health` and reloads. After
+an Install that put a newer app on disk, the host restarts the same way by
+itself. A host started any other way (`reverie serve`, or an app from before
+this) offers no button and says what to do by hand: quit the app with Cmd+Q
+and open it again, or run `reverie restart`.
 
 ### Cutting a release
 
@@ -347,7 +366,9 @@ The mapping, the file names and an SDK tool loop example are in
 `apps/desktop` is a Tauri window over the same one process host `reverie
 serve` runs, lifted from Fellowship's. It starts the host with a bundled Node
 runtime, shows a splash until `/health` answers, then opens the UI on
-127.0.0.1. On quit it stops the host it started, by that process alone. A host
+127.0.0.1. On quit it stops the host it started, by that process alone. When
+that host exits with code 75 it is started again, at most three times a
+minute (see the update section above). A host
 already running the same code on port 4329 is reused; one running other code
 is named in the window and left alone. The window is granted no Tauri
 commands. The icons are generated from the UI's logo (`pnpm --filter

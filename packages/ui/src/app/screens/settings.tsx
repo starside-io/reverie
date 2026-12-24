@@ -1,6 +1,7 @@
 import { AutoDreamCard } from "@/app/components/dream";
 import { PageHeader } from "@/app/components/page-header";
 import { DesktopAppCard, UpdatesCard } from "@/app/components/updates";
+import { VersionLine } from "@/app/components/version";
 
 /**
  * Settings: the opt-in plugin update check, opt-in auto dream and the
@@ -15,6 +16,7 @@ export function Settings() {
         title="Settings"
         description="Everything here is local. Nothing in this app reaches the network by itself, apart from the update check and auto dream below once you turn them on, and the desktop app download when you ask for it."
       />
+      <VersionLine className="bg-card rounded-lg border p-4" />
       <UpdatesCard />
       <AutoDreamCard />
       <DesktopAppCard />

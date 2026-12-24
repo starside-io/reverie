@@ -13,14 +13,22 @@
 // over the same files anyway. Unlike Fellowship's shell, this one never stops
 // a host it did not start. A host running other code is named in the window,
 // and the owner stops it; the app only ever stops its own child.
+//
+// The host it started can ask to be restarted, to load a newer version an
+// update put on disk: it closes the silo and exits with RESTART_EXIT_CODE,
+// and this shell starts it again, the same way and on the same port, from the
+// app bundle as it is on disk now. REVERIE_SUPERVISOR tells the host this
+// shell does that; a host started without it never offers a restart. The page
+// in the window waits for the new host to answer and reloads itself.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::fs::{create_dir_all, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -42,8 +50,84 @@ const MIN_SPLASH: Duration = Duration::from_millis(1400);
 /// The fingerprint of the host this app bundles, from scripts/bundle.mjs.
 const FINGERPRINT: Option<&str> = option_env!("REVERIE_FINGERPRINT");
 
+/// The exit code a host uses to ask to be started again (EX_TEMPFAIL). Matches
+/// RESTART_EXIT_CODE in packages/mini-host/src/restart.ts.
+const RESTART_EXIT_CODE: i32 = 75;
+
+/// The most restarts in RESTART_WINDOW before the shell stops bringing the
+/// host back, so a host that exits for a restart at once is not looped forever.
+const RESTART_LIMIT: usize = 3;
+const RESTART_WINDOW: Duration = Duration::from_secs(60);
+
+/// How often the shell looks whether its host has exited.
+const SUPERVISE_EVERY: Duration = Duration::from_millis(500);
+
 /// The host process, when this app started it. None when one was reused.
-struct Host(Mutex<Option<Child>>);
+struct Host(Arc<Mutex<Option<Child>>>);
+
+/// Everything needed to start the host again, the same way.
+#[derive(Clone)]
+struct Launch {
+    runtime: PathBuf,
+    resources: PathBuf,
+    logs: PathBuf,
+    port: u16,
+}
+
+/// Starts the host with the Node runtime bundled beside this executable.
+fn spawn_host(launch: &Launch) -> std::io::Result<Child> {
+    // The host's own output goes to a log the user can find, rather than to
+    // a pipe nobody reads, which would fill and stall the process.
+    create_dir_all(&launch.logs)?;
+    let log = OpenOptions::new().create(true).append(true).open(launch.logs.join("host.log"))?;
+    Command::new(&launch.runtime)
+        .arg(launch.resources.join("server").join("dist").join("cli.js"))
+        .args(["serve", "--port", &launch.port.to_string()])
+        .env("REVERIE_UI_DIR", launch.resources.join("ui"))
+        // The host exits when this pid does, so a crash of the app never
+        // leaves it running with the silo open.
+        .env("REVERIE_PARENT_PID", std::process::id().to_string())
+        // This shell starts the host again when it exits for a restart.
+        .env("REVERIE_SUPERVISOR", "restart")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log))
+        .spawn()
+}
+
+/// Watches the host this app started. One that exits with RESTART_EXIT_CODE
+/// is started again; one that exits any other way, or is taken on quit, ends
+/// the watch.
+fn supervise(host: Arc<Mutex<Option<Child>>>, launch: Launch) {
+    let mut restarts: Vec<Instant> = Vec::new();
+    loop {
+        thread::sleep(SUPERVISE_EVERY);
+        let Ok(mut guard) = host.lock() else { return };
+        let Some(child) = guard.as_mut() else { return };
+        let status = match child.try_wait() {
+            Ok(None) => continue,
+            Ok(Some(status)) => status,
+            Err(_) => return,
+        };
+        if status.code() != Some(RESTART_EXIT_CODE) {
+            *guard = None;
+            return;
+        }
+        restarts.retain(|at| at.elapsed() < RESTART_WINDOW);
+        if restarts.len() >= RESTART_LIMIT {
+            *guard = None;
+            return;
+        }
+        restarts.push(Instant::now());
+        match spawn_host(&launch) {
+            Ok(next) => *guard = Some(next),
+            Err(_) => {
+                *guard = None;
+                return;
+            }
+        }
+    }
+}
 
 /// What the window should do once the host question is settled.
 enum Plan {
@@ -145,39 +229,30 @@ fn main() {
                 _ => None,
             };
 
-            let (port, child) = match plan {
-                Plan::Reuse(port) => (Some(port), None),
-                Plan::Blocked { .. } => (None, None),
+            let (port, child, launch) = match plan {
+                Plan::Reuse(port) => (Some(port), None, None),
+                Plan::Blocked { .. } => (None, None, None),
                 Plan::Start(port) => {
-                    let resources = app.path().resource_dir()?;
-                    let runtime = std::env::current_exe()?
-                        .parent()
-                        .map(|directory| directory.join("node"))
-                        .ok_or("no directory beside the executable")?;
-
-                    // The host's own output goes to a log the user can find,
-                    // rather than to a pipe nobody reads, which would fill and
-                    // stall the process.
-                    let logs = app.path().app_log_dir()?;
-                    create_dir_all(&logs)?;
-                    let log = OpenOptions::new().create(true).append(true).open(logs.join("host.log"))?;
-
-                    let child = Command::new(runtime)
-                        .arg(resources.join("server").join("dist").join("cli.js"))
-                        .args(["serve", "--port", &port.to_string()])
-                        .env("REVERIE_UI_DIR", resources.join("ui"))
-                        // The host exits when this pid does, so a crash of the
-                        // app never leaves it running with the silo open.
-                        .env("REVERIE_PARENT_PID", std::process::id().to_string())
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::from(log.try_clone()?))
-                        .stderr(Stdio::from(log))
-                        .spawn()?;
-                    (Some(port), Some(child))
+                    let launch = Launch {
+                        resources: app.path().resource_dir()?,
+                        runtime: std::env::current_exe()?
+                            .parent()
+                            .map(|directory| directory.join("node"))
+                            .ok_or("no directory beside the executable")?,
+                        logs: app.path().app_log_dir()?,
+                        port,
+                    };
+                    let child = spawn_host(&launch)?;
+                    (Some(port), Some(child), Some(launch))
                 }
             };
 
-            app.manage(Host(Mutex::new(child)));
+            let host = Arc::new(Mutex::new(child));
+            if let Some(launch) = launch {
+                let watched = Arc::clone(&host);
+                thread::spawn(move || supervise(watched, launch));
+            }
+            app.manage(Host(host));
 
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("Reverie")

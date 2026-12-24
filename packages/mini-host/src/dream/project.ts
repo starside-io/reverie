@@ -119,6 +119,8 @@ export interface ProjectDreamRun {
   failed: number;
   /** Why the last of those failed, in words. */
   lastFailure: string | null;
+  /** What the sessions read so far cost, in US dollars, as the provider said. 0 for Ollama. */
+  costUsd: number;
 }
 
 /** The run as the UI reads it: the stored value, and whether it is still going. */
@@ -348,6 +350,7 @@ function runOf(value: unknown): ProjectDreamRun | null {
     error: typeof run.error === "string" ? run.error : null,
     failed: typeof run.failed === "number" ? run.failed : 0,
     lastFailure: typeof run.lastFailure === "string" ? run.lastFailure : null,
+    costUsd: typeof run.costUsd === "number" && Number.isFinite(run.costUsd) ? run.costUsd : 0,
   };
 }
 
@@ -388,7 +391,7 @@ export function dreamHolderText(holder: ProjectDreamRun): string {
  */
 export function claimProjectDream(
   store: HostStore,
-  run: Omit<ProjectDreamRun, "kind" | "projects" | "done" | "queued" | "finishedAt" | "error" | "failed" | "lastFailure"> & {
+  run: Omit<ProjectDreamRun, "kind" | "projects" | "done" | "queued" | "finishedAt" | "error" | "failed" | "lastFailure" | "costUsd"> & {
     kind?: ProjectDreamKind;
     projects?: number;
   },
@@ -416,6 +419,7 @@ export function claimProjectDream(
         error: null,
         failed: 0,
         lastFailure: null,
+        costUsd: 0,
       },
     };
   });
@@ -482,7 +486,7 @@ export interface ProjectDreamDeps extends DreamDeps {
 }
 
 export type ProjectDreamResult =
-  | { ran: true; total: number; outcomes: DreamOutcome[]; queued: number; failed: number; lastFailure: string | null }
+  | { ran: true; total: number; outcomes: DreamOutcome[]; queued: number; failed: number; lastFailure: string | null; costUsd: number }
   | { ran: false; reason: string };
 
 /**
@@ -523,6 +527,7 @@ export async function runProjectDream(host: MiniHost, slug: string, deps: Projec
 
   const outcomes: DreamOutcome[] = [];
   let queued = 0;
+  let costUsd = 0;
   let total = 0;
   let failed = 0;
   let lastFailure: string | null = null;
@@ -537,11 +542,12 @@ export async function runProjectDream(host: MiniHost, slug: string, deps: Projec
       const outcome = await dreamProjectSession(host, session, folders, settings, deps);
       outcomes.push(outcome);
       queued += outcome.queued ?? 0;
+      costUsd += outcome.costUsd ?? 0;
       if (isDreamFailure(outcome.outcome)) {
         failed += 1;
         lastFailure = outcome.reason ?? outcomeReason(outcome.outcome);
       }
-      patchRun(host.store, { done: index + 1, queued, failed, lastFailure });
+      patchRun(host.store, { done: index + 1, queued, failed, lastFailure, costUsd });
       deps.onSession?.(outcome, index, total);
       // Signed out: every other session would fail the same way. They stay to dream once it is signed in.
       if (outcome.reason === CLAUDE_SIGNED_OUT) {
@@ -554,7 +560,7 @@ export async function runProjectDream(host: MiniHost, slug: string, deps: Projec
     patchRun(host.store, { finishedAt: now().toISOString(), error: error instanceof Error ? error.message : String(error) });
     throw error;
   }
-  return { ran: true, total, outcomes, queued, failed, lastFailure };
+  return { ran: true, total, outcomes, queued, failed, lastFailure, costUsd };
 }
 
 /** Ends the run the host claimed for this process, before any session, saying why. */
@@ -595,7 +601,7 @@ async function dreamProjectSession(
     outcome = { ...outcome, queued: Math.max(0, host.store.listProposals("pending").length - pendingBefore) };
   }
   if (marked) await coreTools.shared.clearReadyForExtraction(host.ports, id);
-  recordDream(host.store, id, outcome.outcome, at(), { reason: outcome.reason ?? null, via: "project" });
+  recordDream(host.store, id, outcome.outcome, at(), { reason: outcome.reason ?? null, via: "project", costUsd: outcome.costUsd ?? null });
   return outcome;
 }
 
@@ -641,6 +647,7 @@ export type AllDreamResult =
       queued: number;
       failed: number;
       lastFailure: string | null;
+      costUsd: number;
       /** Why it stopped before the end, when it did. */
       stopped: string | null;
     }
@@ -682,6 +689,7 @@ export async function runAllDream(host: MiniHost, deps: AllDreamDeps = {}): Prom
   let queued = 0;
   let failed = 0;
   let lastFailure: string | null = null;
+  let costUsd = 0;
   let done = 0;
   let stopped: string | null = null;
   try {
@@ -700,12 +708,13 @@ export async function runAllDream(host: MiniHost, deps: AllDreamDeps = {}): Prom
         const outcome = await dreamProjectSession(host, session, folders, settings, deps);
         outcomes.push(outcome);
         queued += outcome.queued ?? 0;
+        costUsd += outcome.costUsd ?? 0;
         if (isDreamFailure(outcome.outcome)) {
           failed += 1;
           lastFailure = outcome.reason ?? outcomeReason(outcome.outcome);
         }
         done += 1;
-        patchRun(host.store, { done, queued, failed, lastFailure });
+        patchRun(host.store, { done, queued, failed, lastFailure, costUsd });
         deps.onSession?.(outcome, done - 1, total, entry.slug);
         // Signed out: every other session would fail the same way. They stay to dream once it is signed in.
         if (outcome.reason === CLAUDE_SIGNED_OUT) {
@@ -720,5 +729,5 @@ export async function runAllDream(host: MiniHost, deps: AllDreamDeps = {}): Prom
     patchRun(host.store, { finishedAt: now().toISOString(), error: error instanceof Error ? error.message : String(error) });
     throw error;
   }
-  return { ran: true, total, projects, outcomes, queued, failed, lastFailure, stopped };
+  return { ran: true, total, projects, outcomes, queued, failed, lastFailure, costUsd, stopped };
 }

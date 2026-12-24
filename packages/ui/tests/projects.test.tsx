@@ -60,6 +60,8 @@ interface FakeOptions {
   lastAutoFailure?: unknown;
   /** What GET /host/dream/all answers, past the defaults. */
   allPreview?: Record<string, unknown>;
+  /** What memory.browse answers for an input. */
+  browse?: (input: Record<string, unknown>) => unknown[];
 }
 
 function fakeHost(options: FakeOptions = {}) {
@@ -138,6 +140,10 @@ function fakeHost(options: FakeOptions = {}) {
           return json({ ok: true, tool, result: { job: "extract", ready, transcripts: true, incognito: false, next: "" } });
         }
         if (tool === "memory.review") return json({ ok: true, tool, result: { state: "pending", proposals: [], groups: [] } });
+        if (tool === "memory.browse") {
+          const input = (body as { input: Record<string, unknown> }).input;
+          return json({ ok: true, tool, result: { notice: "", order: "asc", items: options.browse?.(input) ?? [], nextCursor: null, anchor: null } });
+        }
       }
       return json({ error: `No fake for ${url}` }, 404);
     }),
@@ -174,7 +180,7 @@ describe("the Projects screen", () => {
     expect(screen.getByText("github.com/jane-doe/elmwood-garden")).toBeTruthy();
     expect(screen.getByRole("link", { name: "WRK/ELM" }).getAttribute("href")).toBe("/library/WRK/ELM");
     expect(screen.getByText("#elmwood")).toBeTruthy();
-    expect(screen.getByText("12")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Show the 12 memories of Elmwood Garden" }).textContent).toBe("12, show");
     expect(screen.getByText("/Users/jane/code/elmwood-garden")).toBeTruthy();
     expect(screen.queryByText("This session works in this project.")).toBeNull();
     await screen.findByText(/Auto dream is off/);
@@ -349,7 +355,7 @@ describe("dreaming a project", () => {
       ],
     });
     render(<Projects />);
-    await screen.findByText("Read 2 sessions: 1 draft in Review. It stopped after 2 of 5: The silo could not be opened.");
+    await screen.findByText("Read 2 sessions: 1 draft in Review. Local, no cost. It stopped after 2 of 5: The silo could not be opened.");
     expect(screen.getByText('1 failed: Ollama at http://127.0.0.1:11434/api/chat answered 404. Is the model "llama3.2" pulled?')).toBeTruthy();
   });
 
@@ -581,5 +587,114 @@ describe("the auto dream card", () => {
     fireEvent.change(url, { target: { value: "http://models.example.test:11434" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await screen.findByText("Refused: the endpoint must be on this machine.");
+  });
+});
+
+function memoryEntry(call: string, title: string, kind: string, extra: Record<string, unknown> = {}) {
+  const [section, shelf, day] = call.split("/");
+  return {
+    id: `id-${call}`,
+    call,
+    shelf: `${section}/${shelf}`,
+    occurredOn: day,
+    kind,
+    state: "active",
+    trust: "stated",
+    scope: "project",
+    scopeRef: "elmwood-garden",
+    title,
+    excerpt: `${title}.`,
+    tags: [],
+    pinned: false,
+    lastConfirmedAt: "2026-12-27T10:00:00.000Z",
+    ...extra,
+  };
+}
+
+describe("what a dream costs, on the Projects screen", () => {
+  it("shows the estimate in the dream confirm: sessions times the average per session", async () => {
+    fakeHost({ preview: { estimate: { local: false, perSessionUsd: 0.65, totalUsd: 7.8, basedOn: 0 } } });
+    render(<Projects />);
+    fireEvent.click(await screen.findByRole("button", { name: "Dream Elmwood Garden" }));
+    const dialog = await screen.findByRole("dialog");
+    await within(dialog).findByText(
+      "Cost: about $7.80, 12 sessions at about $0.65 each (a starting guess until a dream records what it cost).",
+    );
+  });
+
+  it("shows the estimate in the Dream all confirm, from past runs, and local for Ollama", async () => {
+    fakeHost({ allPreview: { estimate: { local: false, perSessionUsd: 0.5, totalUsd: 60, basedOn: 14 } } });
+    render(<Projects />);
+    fireEvent.click(await screen.findByRole("button", { name: "Dream all" }));
+    const dialog = await screen.findByRole("dialog");
+    await within(dialog).findByText("Cost: about $60.00, 120 sessions at about $0.50 each (the average of the last 14 sessions dreamed).");
+  });
+
+  it("says the cost is local for an Ollama dream", async () => {
+    fakeHost({ preview: { provider: "ollama", ollamaModel: "llama3.2", estimate: { local: true, perSessionUsd: 0, totalUsd: 0, basedOn: 0 } } });
+    render(<Projects />);
+    fireEvent.click(await screen.findByRole("button", { name: "Dream Elmwood Garden" }));
+    await within(await screen.findByRole("dialog")).findByText("Cost: local, no cost.");
+  });
+
+  it("says what a finished run cost", async () => {
+    fakeHost({
+      runs: [
+        {
+          run: {
+            project: "elmwood-garden",
+            pid: 51,
+            provider: "claude-cli",
+            total: 9,
+            done: 9,
+            queued: 18,
+            startedAt: "2026-12-24T09:00:00.000Z",
+            finishedAt: "2026-12-24T09:30:00.000Z",
+            error: null,
+            failed: 0,
+            lastFailure: null,
+            costUsd: 5.876,
+          },
+          active: false,
+        },
+      ],
+    });
+    render(<Projects />);
+    await screen.findByText("Read 9 sessions: 18 drafts in Review. Cost about $5.88.");
+  });
+});
+
+describe("a project's memories", () => {
+  it("open from the count, grouped by kind with the overview first, newest first, each a link", async () => {
+    const { groupProjectMemories } = await import("@/app/components/project-memories");
+    const onShelf = [
+      memoryEntry("WRK/ELM/2026-11-02/001", "Use pnpm, not npm", "fact"),
+      memoryEntry("WRK/ELM/2026-12-10/001", "Keep the planner offline first", "fact"),
+      memoryEntry("WRK/ELM/2026-10-01/001", "Elmwood Garden overview", "reference"),
+      memoryEntry("WRK/ELM/2026-12-01/001", "First public release", "episode"),
+      memoryEntry("WRK/ELM/2026-11-20/001", "Prefers short commit subjects", "preference"),
+      memoryEntry("WRK/ELM/2026-09-01/001", "Old note", "fact", { state: "superseded" }),
+    ];
+    const tagged = [memoryEntry("LIF/GTH/2026-12-24/001", "Plot sketch on the train", "reference"), onShelf[0]];
+    const calls: Array<Record<string, unknown>> = [];
+    fakeHost({
+      browse: (input) => {
+        calls.push(input);
+        return input["shelf"] === "WRK/ELM" ? onShelf : tagged;
+      },
+    });
+    render(<Projects />);
+    fireEvent.click(await screen.findByRole("button", { name: "Show the 12 memories of Elmwood Garden" }));
+    const panel = await screen.findByLabelText("Memories of Elmwood Garden");
+    expect(calls).toEqual(
+      expect.arrayContaining([expect.objectContaining({ shelf: "WRK/ELM" }), expect.objectContaining({ tags: ["elmwood"] })]),
+    );
+    const headings = within(panel).getAllByRole("heading").map((heading) => heading.textContent);
+    expect(headings).toEqual(["Overview 1", "Decisions 2", "Preferences 1", "Milestones 1", "References 1"]);
+    const decisions = within(within(panel).getByRole("region", { name: "Decisions" })).getAllByRole("link");
+    expect(decisions.map((link) => link.getAttribute("href"))).toEqual(["/memory/WRK/ELM/2026-12-10/001", "/memory/WRK/ELM/2026-11-02/001"]);
+    expect(within(panel).queryByText("Old note")).toBeNull();
+
+    expect(groupProjectMemories([]).length).toBe(0);
   });
 });

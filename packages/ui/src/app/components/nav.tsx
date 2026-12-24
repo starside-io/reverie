@@ -2,6 +2,7 @@ import { BookOpen, CalendarRange, ConciergeBell, FolderGit2, Inbox, Search, Sett
 
 import { HourglassMark } from "@/app/components/logo";
 import { UpdateLine } from "@/app/components/updates";
+import { VersionLine } from "@/app/components/version";
 import { ThemeToggle } from "@/app/theme";
 import { cn } from "@/lib/cn";
 import { hrefOf, useLinkHandler, type Route } from "@/lib/router";
@@ -12,7 +13,9 @@ import type { ReviewResult } from "@/types";
  * The side rail: the screens, with the review count as a plain number beside
  * its link. No chip, no dot: a number is enough. Settings sits in the list
  * with the other screens, as in Fellowship. At the foot, one line when a
- * plugin update is out (UpdateLine), where Fellowship puts its update button.
+ * plugin update is out (UpdateLine), where Fellowship puts its update button,
+ * and one when this host runs an older version than the one installed
+ * (VersionLine), with a Restart button when the desktop shell can restart it.
  */
 
 const LINKS: Array<{ route: Route; label: string; icon: typeof BookOpen }> = [
@@ -69,6 +72,7 @@ export function Rail({ current }: { current: Route }) {
       </ul>
 
       <div className="mt-auto space-y-2 px-2 pt-3">
+        <VersionLine compact className="text-sidebar-foreground px-1" />
         <UpdateLine />
       </div>
 

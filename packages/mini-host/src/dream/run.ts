@@ -85,8 +85,22 @@ export const DREAM_RUNS_MAX = 1000;
 /** The longest failure reason kept, in characters. Starting value. */
 export const DREAM_REASON_MAX = 300;
 
-/** How much of a claude run's output is kept to say why it failed. */
+/** How much of a claude run's stderr is kept to say why it failed. */
 const CLAUDE_OUTPUT_KEEP = 8 * 1024;
+
+/**
+ * How much of its stdout is kept. With --output-format json, stdout is one
+ * JSON object (the answer, the cost, the usage) that only parses whole, so
+ * it gets more room than stderr. Past this, the answer is lost and the run's
+ * cost is not known; the session is still settled by the review queue.
+ */
+const CLAUDE_STDOUT_KEEP = 256 * 1024;
+
+/**
+ * The average cost of one claude session dream, in US dollars, before any
+ * run has recorded what it cost. Starting value.
+ */
+export const DEFAULT_SESSION_COST_USD = 0.65;
 
 /** What the owner is told when the claude command is not signed in, before a run or after one failed for it. */
 export const CLAUDE_SIGNED_OUT =
@@ -139,6 +153,8 @@ export interface LedgerEntry {
   reason?: string;
   /** Who recorded it: auto dream, or a project dream the owner started. */
   via?: "auto" | "project";
+  /** What the provider said the run cost, in US dollars, when it said (claude's total_cost_usd). */
+  costUsd?: number;
 }
 
 export type DreamLedger = Record<string, LedgerEntry>;
@@ -154,10 +170,15 @@ function ledgerOf(value: unknown): DreamLedger {
         outcome: item.outcome,
         ...(typeof item.reason === "string" ? { reason: item.reason } : {}),
         ...(item.via === "auto" || item.via === "project" ? { via: item.via } : {}),
+        ...(isCost(item.costUsd) ? { costUsd: item.costUsd } : {}),
       };
     }
   }
   return out;
+}
+
+function isCost(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
 function capped(ledger: DreamLedger): DreamLedger {
@@ -190,13 +211,14 @@ export function recordDream(
   sessionId: string,
   outcome: string,
   now: Date = new Date(),
-  extra: { reason?: string | null; via?: LedgerEntry["via"] } = {},
+  extra: { reason?: string | null; via?: LedgerEntry["via"]; costUsd?: number | null } = {},
 ): void {
   const entry: LedgerEntry = {
     at: now.toISOString(),
     outcome,
     ...(extra.reason ? { reason: extra.reason } : {}),
     ...(extra.via ? { via: extra.via } : {}),
+    ...(isCost(extra.costUsd) ? { costUsd: extra.costUsd } : {}),
   };
   store.updateValues([DREAM_LEDGER_KEY], (current) => {
     const ledger = ledgerOf(current[DREAM_LEDGER_KEY]);
@@ -207,6 +229,26 @@ export function recordDream(
 /** True for an outcome that is a failure: failed:<why>, or an answer that was empty or not a draft. */
 export function isDreamFailure(outcome: string): boolean {
   return outcome.startsWith("failed:") || outcome === "empty" || outcome === "invalid";
+}
+
+export interface SessionCostEstimate {
+  /** What one session is expected to cost, in US dollars. */
+  perSessionUsd: number;
+  /** How many past runs with a known cost the average is taken over. 0 means the starting value. */
+  basedOn: number;
+}
+
+/**
+ * The average cost of one session dream, from the costs the ledger
+ * recorded, or DEFAULT_SESSION_COST_USD before there are any. A run that
+ * recorded no cost (Ollama, or an older version) does not count.
+ */
+export function averageSessionCost(ledger: DreamLedger): SessionCostEstimate {
+  const costs = Object.values(ledger)
+    .map((entry) => entry.costUsd)
+    .filter(isCost);
+  if (costs.length === 0) return { perSessionUsd: DEFAULT_SESSION_COST_USD, basedOn: 0 };
+  return { perSessionUsd: costs.reduce((sum, cost) => sum + cost, 0) / costs.length, basedOn: costs.length };
 }
 
 /** The most recent auto dream that failed, with its reason, or null. */
@@ -337,7 +379,7 @@ export interface ClaudeRunResult {
   code: number;
   /** The tail of what it wrote (stdout, then stderr), to say why it failed. */
   output?: string;
-  /** The tail of its stdout alone: with -p, in text mode, the model's final answer. */
+  /** Its stdout alone: with -p and --output-format json, one JSON object holding the final answer and the cost. */
   stdout?: string;
   /** True when it was stopped for taking too long. */
   timedOut?: boolean;
@@ -362,9 +404,9 @@ export const runClaude: ClaudeRunner = (claudePath, args, options) =>
     let stdout = "";
     let stderr = "";
     let timedOut = false;
-    const keep = (kept: string, chunk: Buffer) => (kept + chunk.toString("utf8")).slice(-CLAUDE_OUTPUT_KEEP);
-    child.stdout?.on("data", (chunk: Buffer) => (stdout = keep(stdout, chunk)));
-    child.stderr?.on("data", (chunk: Buffer) => (stderr = keep(stderr, chunk)));
+    const keep = (kept: string, chunk: Buffer, max: number) => (kept + chunk.toString("utf8")).slice(-max);
+    child.stdout?.on("data", (chunk: Buffer) => (stdout = keep(stdout, chunk, CLAUDE_STDOUT_KEEP)));
+    child.stderr?.on("data", (chunk: Buffer) => (stderr = keep(stderr, chunk, CLAUDE_OUTPUT_KEEP)));
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill("SIGTERM");
@@ -381,7 +423,7 @@ export const runClaude: ClaudeRunner = (claudePath, args, options) =>
       setTimeout(() => {
         child.stdout?.destroy();
         child.stderr?.destroy();
-        const output = [stdout.trim(), stderr.trim()].filter((part) => part.length > 0).join("\n");
+        const output = [stdout.trim(), stderr.trim()].filter((part) => part.length > 0).join("\n").slice(-CLAUDE_STDOUT_KEEP);
         const said = stdout.trim();
         resolve({ code: code ?? 1, ...(output ? { output } : {}), ...(said ? { stdout: said } : {}), ...(timedOut ? { timedOut } : {}) });
       }, 100);
@@ -390,7 +432,8 @@ export const runClaude: ClaudeRunner = (claudePath, args, options) =>
 
 /**
  * The argv for one headless dream of one session: no transcript kept
- * (--no-session-persistence, which works with -p only), and, when given, the
+ * (--no-session-persistence, which works with -p only), the answer as JSON
+ * so the run says what it cost (--output-format json), and, when given, the
  * session id the run is started under, recorded first so it is known.
  */
 export function claudeDreamArgs(sessionId: string, runSessionId?: string): string[] {
@@ -400,8 +443,60 @@ export function claudeDreamArgs(sessionId: string, runSessionId?: string): strin
     "--allowedTools",
     DREAM_ALLOWED_TOOLS.join(","),
     "--no-session-persistence",
+    "--output-format",
+    "json",
     ...(runSessionId ? ["--session-id", runSessionId] : []),
   ];
+}
+
+/** What --output-format json says, as far as a dream needs it. */
+export interface ClaudeJsonAnswer {
+  /** The model's final answer, or the error claude reports. */
+  result: string | null;
+  /** What the run cost, in US dollars, when it said. */
+  costUsd: number | null;
+}
+
+/**
+ * Reads claude's --output-format json answer: {"result": "...",
+ * "total_cost_usd": 0.42, ...}. Null when stdout is not that object (an older
+ * claude, a run cut short, a stand in that answers in text).
+ */
+export function parseClaudeJson(stdout: string | undefined): ClaudeJsonAnswer | null {
+  const text = stdout?.trim() ?? "";
+  if (!text.startsWith("{")) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const answer = parsed as { result?: unknown; total_cost_usd?: unknown };
+  return {
+    result: typeof answer.result === "string" ? answer.result : null,
+    costUsd: isCost(answer.total_cost_usd) ? answer.total_cost_usd : null,
+  };
+}
+
+/**
+ * A run's result as the reason rules read it: with the JSON answer taken
+ * apart, stdout is the model's final answer alone, and the output is that
+ * answer then stderr, as in text mode. A run whose stdout is not JSON is
+ * left as it is.
+ */
+export function claudeAnswerView(result: ClaudeRunResult): { view: ClaudeRunResult; costUsd: number | null } {
+  const answer = parseClaudeJson(result.stdout);
+  if (answer === null) return { view: result, costUsd: null };
+  const raw = result.stdout?.trim() ?? "";
+  const rest = (result.output ?? "").replace(raw, "").trim();
+  const said = answer.result?.trim() ?? "";
+  const output = [said, rest].filter((part) => part.length > 0).join("\n");
+  const { stdout: _stdout, output: _output, ...others } = result;
+  return {
+    view: { ...others, ...(said ? { stdout: said } : {}), ...(output ? { output } : {}) },
+    costUsd: answer.costUsd,
+  };
 }
 
 /** What a failed:incomplete reason says when claude's answer cannot be read as words. */
@@ -470,6 +565,8 @@ export interface DreamOutcome {
   queued?: number;
   /** Why it failed, in words, when it did. */
   reason?: string;
+  /** What the provider said the run cost, in US dollars: claude's total_cost_usd, 0 for Ollama. */
+  costUsd?: number;
 }
 
 /** The reason for an outcome that failed without saying why itself. */
@@ -544,11 +641,13 @@ export async function dreamClaimed(
     const runId = randomUUID();
     recordDreamRun(host.store, runId, now);
     const pendingBefore = host.store.listProposals("pending").length;
-    const result = await (deps.runClaude ?? runClaude)(claude, claudeDreamArgs(sessionId, runId), {
+    const ran = await (deps.runClaude ?? runClaude)(claude, claudeDreamArgs(sessionId, runId), {
       cwd: folder,
       env,
       timeoutMs: CLAUDE_DREAM_TIMEOUT_MS,
     });
+    const { view: result, costUsd } = claudeAnswerView(ran);
+    const cost = costUsd === null ? {} : { costUsd };
     // The claude CLI does not say how many it queued: the review queue does.
     const queued = Math.max(0, host.store.listProposals("pending").length - pendingBefore);
     if (result.code !== 0) {
@@ -557,6 +656,7 @@ export async function dreamClaimed(
         outcome: result.timedOut ? "failed:timeout" : `failed:exit_${result.code}`,
         queued,
         reason: claudeFailureReason(result),
+        ...cost,
       };
     }
     // Exit 0 says only that claude stopped, not that it drafted. A session
@@ -564,8 +664,8 @@ export async function dreamClaimed(
     // something queued or with no candidates (memory.propose_draft), so one
     // still waiting was not extracted, whatever claude says it did.
     const waiting = (await coreTools.shared.readyForExtraction(host.ports)).includes(sessionId);
-    if (waiting) return { session: sessionId, outcome: "failed:incomplete", queued, reason: claudeIncompleteReason(result) };
-    return { session: sessionId, outcome: queued > 0 ? "drafted" : "nothing", queued };
+    if (waiting) return { session: sessionId, outcome: "failed:incomplete", queued, reason: claudeIncompleteReason(result), ...cost };
+    return { session: sessionId, outcome: queued > 0 ? "drafted" : "nothing", queued, ...cost };
   }
 
   if (!settings.ollamaModel) return { session: sessionId, outcome: "failed:no_model", reason: outcomeReason("failed:no_model")! };
@@ -585,7 +685,8 @@ export async function dreamClaimed(
     outcome = "failed:incomplete";
     reason = `The dream ended after ${result.pages} ${result.pages === 1 ? "page" : "pages"} without proposing every page of the session.`;
   }
-  return { session: sessionId, outcome, queued: result.queued, ...(reason ? { reason } : {}) };
+  // Ollama runs on this machine: it costs nothing.
+  return { session: sessionId, outcome, queued: result.queued, ...(reason ? { reason } : {}), costUsd: 0 };
 }
 
 /** The reason of an error thrown while dreaming, trimmed. */
@@ -627,7 +728,11 @@ async function dreamOne(
   } catch (error) {
     outcome = { session: sessionId, outcome: "failed:error", reason: errorReason(error) };
   }
-  recordDream(host.store, sessionId, outcome.outcome, deps.now?.() ?? new Date(), { reason: outcome.reason ?? null, via: "auto" });
+  recordDream(host.store, sessionId, outcome.outcome, deps.now?.() ?? new Date(), {
+    reason: outcome.reason ?? null,
+    via: "auto",
+    costUsd: outcome.costUsd ?? null,
+  });
   return outcome;
 }
 

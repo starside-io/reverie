@@ -83,3 +83,33 @@ export function staleNotice(stale: StaleServer): string {
       : `This Reverie server is version ${stale.running}, and version ${stale.installed} is installed.`;
   return `${what} Tell the user to quit the app that started it and open it again to load the new version: Cmd+Q on a Mac, since closing the window leaves the old server running.`;
 }
+
+export interface VersionStatus {
+  /** The version this process loaded when it started. */
+  running: string;
+  /** What a restart of this host would load: its own package.json as it is on disk now. Null when it is gone. */
+  onDisk: string | null;
+  /** The plugin version Claude Code records, or null when the plugin is not installed. */
+  plugin: string | null;
+  /** True when the installed plugin, or the files this host started from, are newer than what runs. */
+  behind: boolean;
+  /** True when restarting this host would load a newer version than the one running. */
+  restartLoadsNewer: boolean;
+}
+
+/**
+ * Where this host stands against what is installed, for the app's rail line
+ * and Settings. Unlike staleServer, the plugin record counts wherever this
+ * build runs from: the owner updates the plugin, and a host that still runs
+ * the older code should say so. A restart only helps when the files this
+ * host starts from are newer, which restartLoadsNewer says.
+ */
+export function versionStatus(options: StalenessOptions = {}): VersionStatus {
+  const env = options.env ?? process.env;
+  const running = options.running ?? REVERIE_VERSION;
+  const onDisk = readVersion(options.packageUrl ?? PACKAGE_URL);
+  const plugin = readInstalledPlugin(env)?.version ?? null;
+  const newer = (version: string | null) => version !== null && compareVersions(version, running) > 0;
+  const restartLoadsNewer = newer(onDisk);
+  return { running, onDisk, plugin, behind: restartLoadsNewer || newer(plugin), restartLoadsNewer };
+}

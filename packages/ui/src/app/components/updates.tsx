@@ -1,7 +1,8 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { RefreshCw } from "lucide-react";
 
-import { updates, type DesktopAppStatus, type InstallResult, type UpdateStatus } from "@/client";
+import { updates, version, type DesktopAppStatus, type InstallResult, type UpdateStatus } from "@/client";
+import { awaitNewHost } from "@/app/components/version";
 import { SectionCard } from "@/ds/section-card";
 import { Button } from "@/ui/button";
 import { Label } from "@/ui/label";
@@ -63,6 +64,8 @@ async function toggle(enabled: boolean) {
 async function install() {
   if (state.installing) return;
   set({ installing: true, result: null });
+  // Known before the update, so a host that restarts after it can be told from this one.
+  const before = await version.pid();
   let result: InstallResult;
   try {
     result = await updates.install();
@@ -75,6 +78,11 @@ async function install() {
     };
   }
   set({ installing: false, result });
+  // The host restarts itself onto the new version: wait for it, then reload.
+  if (result.ok && result.restarting) {
+    await awaitNewHost(before);
+    return;
+  }
   if (result.ok) await load();
 }
 
@@ -99,7 +107,13 @@ export function UpdateLine() {
   const { status, installing, result } = useUpdates();
 
   if (result?.ok) {
-    return <p className="text-positive px-1 text-xs">Reverie is updated. Restart Claude Code to load it.</p>;
+    return (
+      <p className="text-positive px-1 text-xs">
+        {result.restarting
+          ? "Reverie is updated. Restarting it to load the new version."
+          : "Reverie is updated. Restart Claude Code to load it."}
+      </p>
+    );
   }
   if (!status?.updateAvailable && !installing) return null;
 

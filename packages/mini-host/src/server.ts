@@ -17,6 +17,7 @@ import {
   updateHostLock,
 } from "./host-lock.js";
 import { desktopAppStatus, installDesktopApp, type AppInstallSeams } from "./desktop-app.js";
+import { dismissDuplicates, sweepDuplicates } from "./duplicates.js";
 import { ownerGuard } from "./guard.js";
 import { rpcRoutes } from "./rpc.js";
 import {
@@ -26,7 +27,8 @@ import {
   type CommandRunner,
   type UpdateOptions,
 } from "./updates.js";
-import { REVERIE_VERSION } from "./version.js";
+import { REVERIE_VERSION, versionStatus, type VersionStatus } from "./version.js";
+import { NO_RESTART, RESTART_DELAY_MS, RESTART_EXIT_CODE, hostRestart, type HostRestart } from "./restart.js";
 import { parseDreamPatch, readDreamSettings, writeDreamSettings } from "./dream/settings.js";
 import {
   claimProjectDream,
@@ -39,7 +41,7 @@ import {
   setProjectDreamPid,
   type ClaudeSignedIn,
 } from "./dream/project.js";
-import { lastAutoDreamFailure, readDreamLedger } from "./dream/run.js";
+import { averageSessionCost, lastAutoDreamFailure, readDreamLedger } from "./dream/run.js";
 
 /**
  * The HTTP surface: /rpc for the module, and /host for the things that belong
@@ -107,9 +109,44 @@ export interface AppOptions {
   };
   /** The project dream: how its process is started, and seams for a test. */
   projectDream?: ProjectDreamOptions;
+  /** How this host restarts to load a newer version. Without one it cannot, and says what to do by hand. */
+  restart?: HostRestart;
+  /** For a test: where this host stands against what is installed. Defaults to versionStatus(). */
+  version?: () => VersionStatus;
+  /** For a test: how long after answering a restart begins. */
+  restartDelayMs?: number;
 }
 
 const EXPECTED_JSON = "Expected a JSON request with content-type application/json.";
+
+/** The most decisions one bulk request takes. Starting value. */
+export const BULK_DECISIONS_MAX = 500;
+
+export interface BulkDecision {
+  id: string;
+  decision: "confirm" | "reject";
+}
+
+export type BulkDecisionResult =
+  | { id: string; decision: BulkDecision["decision"]; ok: true; committed: string | null }
+  | { id: string; decision: BulkDecision["decision"]; ok: false; error: { code: string; message: string } };
+
+/** The decisions of a bulk request, or why they cannot be read. */
+export function parseBulkDecisions(value: unknown): BulkDecision[] | string {
+  if (!Array.isArray(value) || value.length === 0) return "Expected { decisions: [{ id, decision: confirm | reject }] } with at least one.";
+  if (value.length > BULK_DECISIONS_MAX) return `At most ${BULK_DECISIONS_MAX} decisions at once.`;
+  const out: BulkDecision[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    const item = entry as { id?: unknown; decision?: unknown } | null;
+    if (typeof item?.id !== "string" || item.id.length === 0) return "Every decision names a proposal id.";
+    if (item.decision !== "confirm" && item.decision !== "reject") return "Every decision is confirm or reject.";
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    out.push({ id: item.id, decision: item.decision });
+  }
+  return out;
+}
 
 /**
  * The update and app routes take JSON only, as /rpc does in the guard: a
@@ -196,6 +233,106 @@ export function createApp(host: MiniHost, options: AppOptions = {}): Hono {
     }
   });
 
+  /**
+   * Many decisions at once, from Review's bulk actions: each one through
+   * memory.decide exactly as the single route runs it, one after the other.
+   * A refusal does not stop the rest; every id gets its own answer.
+   */
+  hostRoutes.post("/review/bulk", async (context) => {
+    if (!isJson(context.req.header("content-type"))) {
+      return context.json({ ok: false, error: { code: "invalid_input", message: EXPECTED_JSON } }, 415);
+    }
+    const body = (await context.req.json().catch(() => null)) as { decisions?: unknown } | null;
+    const decisions = parseBulkDecisions(body?.decisions);
+    if (typeof decisions === "string") return context.json({ ok: false, error: { code: "invalid_input", message: decisions } }, 400);
+
+    const results: BulkDecisionResult[] = [];
+    for (const { id, decision } of decisions) {
+      try {
+        const result = (await host.api.invoke("memory.decide", { proposalId: id, decision, confirmedByUser: true })) as {
+          committed?: { call?: string } | null;
+        };
+        results.push({ id, decision, ok: true, committed: result.committed?.call ?? null });
+      } catch (error) {
+        results.push({
+          id,
+          decision,
+          ok: false,
+          error: {
+            code: error instanceof coreTools.ToolError ? error.code : "failed",
+            message: error instanceof Error ? error.message : String(error),
+          },
+        });
+      }
+    }
+    const count = (decision: BulkDecision["decision"]) => results.filter((entry) => entry.ok && entry.decision === decision).length;
+    return context.json({
+      ok: true,
+      confirmed: count("confirm"),
+      rejected: count("reject"),
+      refused: results.filter((entry) => !entry.ok).length,
+      results,
+    });
+  });
+
+  /**
+   * The Front desk's duplicate sweep (duplicates.ts): near duplicate active
+   * memories in groups, optionally on one shelf or in one project. Merging a
+   * group runs memory.merge once per memory folded into the one kept, as an
+   * assistant would, with the owner's click as the yes; a merge that is
+   * refused does not stop the rest. "Not duplicates" is kept in host.db.
+   */
+  hostRoutes.get("/duplicates", async (context) => {
+    const shelf = context.req.query("shelf")?.trim() || undefined;
+    const project = context.req.query("project")?.trim() || undefined;
+    return context.json(await sweepDuplicates(host, { ...(shelf ? { shelf } : {}), ...(project ? { project } : {}) }));
+  });
+
+  hostRoutes.post("/duplicates/merge", async (context) => {
+    if (!isJson(context.req.header("content-type"))) {
+      return context.json({ ok: false, error: { code: "invalid_input", message: EXPECTED_JSON } }, 415);
+    }
+    const body = (await context.req.json().catch(() => null)) as { keep?: unknown; absorb?: unknown } | null;
+    const keep = typeof body?.keep === "string" ? body.keep : null;
+    const absorb = Array.isArray(body?.absorb) ? body.absorb.filter((call): call is string => typeof call === "string" && call !== keep) : [];
+    if (!keep || absorb.length === 0) {
+      return context.json({ ok: false, error: { code: "invalid_input", message: "Expected { keep: call, absorb: [call, ...] }." } }, 400);
+    }
+    const results: Array<{ call: string; ok: boolean; error?: { code: string; message: string } }> = [];
+    let survivor = keep;
+    for (const call of [...new Set(absorb)]) {
+      try {
+        const merged = (await host.api.invoke("memory.merge", { survivor, absorbed: call, confirmedByUser: true })) as {
+          memory: { call: string };
+        };
+        survivor = merged.memory.call;
+        results.push({ call, ok: true });
+      } catch (error) {
+        results.push({
+          call,
+          ok: false,
+          error: {
+            code: error instanceof coreTools.ToolError ? error.code : "failed",
+            message: error instanceof Error ? error.message : String(error),
+          },
+        });
+      }
+    }
+    return context.json({ ok: results.some((entry) => entry.ok), kept: survivor, results });
+  });
+
+  hostRoutes.post("/duplicates/dismiss", async (context) => {
+    if (!isJson(context.req.header("content-type"))) {
+      return context.json({ ok: false, error: { code: "invalid_input", message: EXPECTED_JSON } }, 415);
+    }
+    const body = (await context.req.json().catch(() => null)) as { ids?: unknown } | null;
+    const ids = Array.isArray(body?.ids) ? body.ids.filter((id): id is string => typeof id === "string" && id.length > 0) : [];
+    if (new Set(ids).size < 2) {
+      return context.json({ ok: false, error: { code: "invalid_input", message: "Expected { ids: [id, id, ...] }, two at least." } }, 400);
+    }
+    return context.json({ ok: true, pairs: dismissDuplicates(host.store, ids) });
+  });
+
   hostRoutes.get("/audit", (context) =>
     context.json({ entries: host.store.listAudit(limitOf(context.req.query("limit"))) }),
   );
@@ -237,6 +374,13 @@ export function createApp(host: MiniHost, options: AppOptions = {}): Hono {
    * another origin cannot make this host call GitHub (the guard lets a
    * cross-origin GET through, since it cannot read the answer).
    */
+  // How this host restarts to load a newer version; see the /version route below.
+  const restart = options.restart ?? NO_RESTART;
+  const version = options.version ?? (() => versionStatus());
+  const restartLater = () => {
+    setTimeout(() => restart.request(), options.restartDelayMs ?? RESTART_DELAY_MS);
+  };
+
   const updates = options.updates ?? {};
   const { app: appSeams, ...updateSeams } = updates;
   const updatesEnabled = () => host.store.readSetting(UPDATES_SETTING) === true;
@@ -271,7 +415,29 @@ export function createApp(host: MiniHost, options: AppOptions = {}): Hono {
       ...(updateSeams.claudePath === undefined ? {} : { claudePath: updateSeams.claudePath }),
       app: { ...appSeams, ...(updateSeams.fetch ? { fetch: updateSeams.fetch } : {}) },
     });
-    return context.json(result, result.ok ? 200 : 502);
+    // The new version is on disk: a host its shell brings back restarts on it at once.
+    const restarting = result.ok && restart.supported && version().restartLoadsNewer;
+    if (restarting) restartLater();
+    return context.json({ ...result, restarting }, result.ok ? 200 : 502);
+  });
+
+  /**
+   * The running version against what is installed, for the rail line and
+   * Settings, and whether this host can restart itself to load it. A restart
+   * answers first, then closes the host and exits for the desktop shell to
+   * start it again (restart.ts). A host nobody would bring back refuses, with
+   * what to do by hand.
+   */
+
+  hostRoutes.get("/version", (context) =>
+    context.json({ ...version(), restart: { supported: restart.supported, how: restart.how } }),
+  );
+
+  hostRoutes.post("/restart", (context) => {
+    if (!isJson(context.req.header("content-type"))) return context.json({ ok: false, message: EXPECTED_JSON }, 415);
+    if (!restart.supported) return context.json({ ok: false, message: restart.how }, 409);
+    restartLater();
+    return context.json({ ok: true, restarting: true, pid: process.pid }, 202);
   });
 
   /**
@@ -309,6 +475,16 @@ export function createApp(host: MiniHost, options: AppOptions = {}): Hono {
       ...(projectDream.claudePath === undefined ? {} : { claudePath: projectDream.claudePath }),
       ...(projectDream.claudeSignedIn ? { signedIn: projectDream.claudeSignedIn } : {}),
     });
+  /**
+   * What a dream of this many sessions is expected to cost: the average of
+   * what past claude runs recorded, else a starting value. Ollama runs on this
+   * machine and costs nothing.
+   */
+  const dreamEstimate = (settings: ReturnType<typeof readDreamSettings>, sessions: number) => {
+    if (settings.provider === "ollama") return { local: true, perSessionUsd: 0, totalUsd: 0, basedOn: 0 };
+    const average = averageSessionCost(readDreamLedger(host.store));
+    return { local: false, ...average, totalUsd: average.perSessionUsd * sessions };
+  };
   const projectExists = async (slug: string) =>
     (await host.silo.project.findUnique({ where: { slug }, select: { slug: true } })) !== null;
 
@@ -353,6 +529,7 @@ export function createApp(host: MiniHost, options: AppOptions = {}): Hono {
       ollamaModel: settings.ollamaModel,
       problem: await dreamProblem(settings),
       sessions: sessions.length,
+      estimate: dreamEstimate(settings, sessions.length),
       ...dreamState(),
     });
   });
@@ -397,12 +574,14 @@ export function createApp(host: MiniHost, options: AppOptions = {}): Hono {
   hostRoutes.get("/dream/all", async (context) => {
     const settings = readDreamSettings(host.store);
     const plan = await pendingAllSessions(host, projectsDir());
+    const sessions = plan.reduce((sum, entry) => sum + entry.sessions.length, 0);
     return context.json({
       provider: settings.provider,
       ollamaModel: settings.ollamaModel,
       problem: await dreamProblem(settings),
       projects: plan.length,
-      sessions: plan.reduce((sum, entry) => sum + entry.sessions.length, 0),
+      sessions,
+      estimate: dreamEstimate(settings, sessions),
       ...dreamState(),
     });
   });
@@ -538,6 +717,8 @@ export interface ServeOptions extends MiniHostOptions {
   uiDir?: string;
   /** Starts a project dream's process. Without one, the Projects screen cannot dream. */
   launchDream?: ProjectDreamLauncher;
+  /** How the process ends for a restart. Defaults to process.exit. A seam for tests. */
+  exit?: (code: number) => void;
 }
 
 export interface RunningHost {
@@ -570,9 +751,16 @@ export async function serveMiniHost(options: ServeOptions = {}): Promise<Running
     throw error;
   }
   const uiDir = options.uiDir ?? env[UI_DIR_ENV]?.trim();
+  // Filled in once the server is up: a restart closes it, then exits for the shell to start it again.
+  let closeForRestart: (() => Promise<void>) | null = null;
+  const exit = options.exit ?? ((code: number) => process.exit(code));
   const app = createApp(host, {
     ...(uiDir ? { uiDir } : {}),
     projectDream: { env, ...(options.launchDream ? { launch: options.launchDream } : {}) },
+    restart: hostRestart(env, () => {
+      const closing = closeForRestart ? closeForRestart() : Promise.resolve();
+      void closing.catch(() => undefined).finally(() => exit(RESTART_EXIT_CODE));
+    }),
   });
   const port = resolvePort(env, options.port);
 
@@ -617,7 +805,7 @@ export async function serveMiniHost(options: ServeOptions = {}): Promise<Running
     process.once("exit", dropLock);
   }
 
-  return {
+  const running: RunningHost = {
     host,
     port: actual,
     url,
@@ -634,4 +822,6 @@ export async function serveMiniHost(options: ServeOptions = {}): Promise<Running
       }
     },
   };
+  closeForRestart = running.close;
+  return running;
 }

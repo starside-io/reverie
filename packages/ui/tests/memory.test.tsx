@@ -159,3 +159,31 @@ describe("the memory page", () => {
     expect(await screen.findByText(/was forgotten\. Its number points at nothing/)).toBeTruthy();
   });
 });
+
+describe("a source with no quote", () => {
+  it("says it holds none of the owner's words, in place of an empty quote", async () => {
+    memoryHost({
+      "memory.sources": () => ({
+        memoryId: "m-1",
+        call: CHRISTMAS,
+        sources: [
+          {
+            sourceId: "s-2",
+            kind: "document",
+            label: "notes/elmwood.md",
+            uri: null,
+            trust: "confirmed",
+            occurredAt: null,
+            createdAt: "2026-12-27T10:00:00.000Z",
+            quote: null,
+            citedBy: 1,
+          },
+        ],
+      }),
+    });
+    const { container } = render(<Memory call={CHRISTMAS} />);
+    await screen.findByText("No quote: written from docs or a summary, not the owner's words.");
+    expect(screen.getByText("notes/elmwood.md")).toBeTruthy();
+    expect(container.querySelectorAll("blockquote")).toHaveLength(0);
+  });
+});
