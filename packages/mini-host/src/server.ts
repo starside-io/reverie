@@ -35,7 +35,9 @@ import {
   providerProblem,
   readProjectDream,
   setProjectDreamPid,
+  type ClaudeSignedIn,
 } from "./dream/project.js";
+import { lastAutoDreamFailure, readDreamLedger } from "./dream/run.js";
 
 /**
  * The HTTP surface: /rpc for the module, and /host for the things that belong
@@ -86,6 +88,8 @@ export interface ProjectDreamOptions {
   projectsDir?: string;
   /** For a test: where claude is, or null for none. */
   claudePath?: string | null;
+  /** For a test: whether claude is signed in. Defaults to `claude auth status`, cached briefly. */
+  claudeSignedIn?: ClaudeSignedIn;
   /** For a test: whether a pid is alive. */
   alive?: (pid: number) => boolean;
 }
@@ -275,7 +279,9 @@ export function createApp(host: MiniHost, options: AppOptions = {}): Hono {
    * updates.check, and are changed only by a JSON post, as the update switch
    * is.
    */
-  hostRoutes.get("/dream", (context) => context.json(readDreamSettings(host.store)));
+  hostRoutes.get("/dream", (context) =>
+    context.json({ ...readDreamSettings(host.store), lastAutoFailure: lastAutoDreamFailure(readDreamLedger(host.store)) }),
+  );
 
   hostRoutes.post("/dream/settings", async (context) => {
     if (!isJson(context.req.header("content-type"))) return context.json({ error: EXPECTED_JSON }, 415);
@@ -296,6 +302,11 @@ export function createApp(host: MiniHost, options: AppOptions = {}): Hono {
   const dreamEnv = projectDream.env ?? process.env;
   const projectsDir = () => projectDream.projectsDir ?? claudeProjectsDir(dreamEnv);
   const dreamState = () => readProjectDream(host.store, new Date(), projectDream.alive);
+  const dreamProblem = (settings: ReturnType<typeof readDreamSettings>) =>
+    providerProblem(host, settings, dreamEnv, {
+      ...(projectDream.claudePath === undefined ? {} : { claudePath: projectDream.claudePath }),
+      ...(projectDream.claudeSignedIn ? { signedIn: projectDream.claudeSignedIn } : {}),
+    });
   const projectExists = async (slug: string) =>
     (await host.silo.project.findUnique({ where: { slug }, select: { slug: true } })) !== null;
 
@@ -336,7 +347,7 @@ export function createApp(host: MiniHost, options: AppOptions = {}): Hono {
       project: slug,
       provider: settings.provider,
       ollamaModel: settings.ollamaModel,
-      problem: providerProblem(host, settings, dreamEnv, projectDream.claudePath),
+      problem: await dreamProblem(settings),
       sessions: sessions.length,
       ...dreamState(),
     });
@@ -347,7 +358,7 @@ export function createApp(host: MiniHost, options: AppOptions = {}): Hono {
     const slug = context.req.param("slug");
     if (!(await projectExists(slug))) return context.json({ error: `No project ${slug}.` }, 404);
     const settings = readDreamSettings(host.store);
-    const problem = providerProblem(host, settings, dreamEnv, projectDream.claudePath);
+    const problem = await dreamProblem(settings);
     if (problem !== null) return context.json({ error: problem }, 400);
     if (!projectDream.launch) {
       return context.json({ error: "This host cannot start a dream in the background. Run reverie dream --project from a terminal." }, 503);

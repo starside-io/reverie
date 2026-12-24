@@ -244,8 +244,17 @@ export interface DreamSettings {
   ollamaModel: string | null;
 }
 
+/** The most recent auto dream that failed, as the host's ledger records it. */
+export interface AutoDreamFailure {
+  session: string;
+  at: string;
+  outcome: string;
+  reason: string;
+}
+
 export const dream = {
-  settings: () => hostGet<DreamSettings>("/host/dream"),
+  /** The settings, and the most recent auto dream failure, if any. */
+  settings: () => hostGet<DreamSettings & { lastAutoFailure?: AutoDreamFailure | null }>("/host/dream"),
 
   /** Saves part of the settings. The host's refusal comes back as the error's message. */
   async save(patch: Partial<DreamSettings>): Promise<DreamSettings> {
@@ -286,6 +295,10 @@ export interface ProjectDreamRun {
   startedAt: string;
   finishedAt: string | null;
   error: string | null;
+  /** Sessions that failed. Older hosts leave it out. */
+  failed?: number;
+  /** Why the last of those failed, in words. */
+  lastFailure?: string | null;
 }
 
 export interface ProjectDreamState {

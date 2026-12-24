@@ -31,12 +31,25 @@ import { Button } from "@/ui/button";
  * project's past Claude Code sessions can be dreamed, behind a confirm that
  * repeats the warning, names the provider and says how many sessions will be
  * read. One dream runs at a time, in the background on the host; its
- * progress is plain text on the project's card. Says whether auto dream is
+ * progress is plain text on the project's card, and once it ends, what it
+ * read, what went to Review and what failed and why, until the next run or
+ * until the owner dismisses it. Says whether auto dream is
  * on, and how many finished sessions wait for extraction across the library.
  */
 
 /** How often a running project dream is asked how far it got. */
 const DREAM_POLL_MS = 2000;
+
+/** Where the start time of the last finished run the owner dismissed is kept. */
+export const DISMISSED_RUN_KEY = "reverie.dream.dismissed";
+
+function readDismissed(): string | null {
+  try {
+    return window.localStorage.getItem(DISMISSED_RUN_KEY);
+  } catch {
+    return null;
+  }
+}
 
 const PROVIDER_LABEL: Record<DreamProvider, string> = {
   "claude-cli": "Claude CLI",
@@ -58,6 +71,16 @@ export function Projects() {
   const [toDream, setToDream] = useState<{ project: ProjectEntry; preview: ProjectDreamPreview | null; error: string | null } | null>(null);
   const [starting, setStarting] = useState(false);
   const [dreamState, setDreamState] = useState<ProjectDreamState | null>(null);
+  const [dismissed, setDismissed] = useState<string | null>(readDismissed);
+
+  function dismissRun(run: ProjectDreamRun) {
+    setDismissed(run.startedAt);
+    try {
+      window.localStorage.setItem(DISMISSED_RUN_KEY, run.startedAt);
+    } catch {
+      // Dismissed for this page only.
+    }
+  }
 
   useEffect(() => {
     void dream
@@ -232,8 +255,13 @@ export function Projects() {
                 onDelete={() => askDelete([project])}
                 onDream={() => void askDream(project)}
                 dreamDisabled={running !== null}
-                run={dreamState?.run?.project === project.slug ? dreamState.run : null}
+                run={
+                  dreamState?.run?.project === project.slug && (running === project.slug || dreamState.run.startedAt !== dismissed)
+                    ? dreamState.run
+                    : null
+                }
                 runActive={running === project.slug}
+                onDismissRun={() => dreamState?.run && dismissRun(dreamState.run)}
               />
             ))}
           </div>
@@ -383,8 +411,19 @@ function runText(run: ProjectDreamRun, active: boolean): string {
     return `Dreaming ${at} of ${run.total}.${run.queued > 0 ? ` ${plural(run.queued, "draft", "drafts")} so far, waiting in Review.` : ""}`;
   }
   if (run.finishedAt === null) return `The last dream stopped after ${run.done} of ${run.total} sessions.`;
-  if (run.error) return `The last dream stopped after ${run.done} of ${run.total} sessions: ${run.error}`;
-  return `Dreamed ${plural(run.done, "session", "sessions")}. ${plural(run.queued, "draft waits", "drafts wait")} in Review.`;
+  if (run.done === 0 && run.error) return `The dream did not run: ${run.error}`;
+  const read = `Read ${plural(run.done, "session", "sessions")}: ${plural(run.queued, "draft", "drafts")} in Review.`;
+  // A stop for the same reason the last session failed is said once, on the failure line.
+  const why = run.error && run.error !== run.lastFailure ? run.error : null;
+  if (run.done < run.total) return `${read} It stopped after ${run.done} of ${run.total}${why ? `: ${why}` : "."}`;
+  return why ? `${read} ${why}` : read;
+}
+
+/** The failure line of a finished run: how many failed, and why the last one did. Null when none did. */
+function failureText(run: ProjectDreamRun): string | null {
+  const failed = run.failed ?? 0;
+  if (failed === 0) return null;
+  return `${failed} failed: ${run.lastFailure ?? "no reason was given."}`;
 }
 
 function ProjectCard({
@@ -399,6 +438,7 @@ function ProjectCard({
   dreamDisabled,
   run,
   runActive,
+  onDismissRun,
 }: {
   project: ProjectEntry;
   current: boolean;
@@ -411,7 +451,9 @@ function ProjectCard({
   dreamDisabled: boolean;
   run: ProjectDreamRun | null;
   runActive: boolean;
+  onDismissRun: () => void;
 }) {
+  const failure = run && !runActive ? failureText(run) : null;
   return (
     <SectionCard
       title={
@@ -483,7 +525,17 @@ function ProjectCard({
           )}
         </dd>
       </dl>
-      {run ? <p className="text-muted-foreground mt-3 text-sm">{runText(run, runActive)}</p> : null}
+      {run ? (
+        <div className="mt-3 space-y-1 text-sm" role="status">
+          <p className="text-muted-foreground">{runText(run, runActive)}</p>
+          {failure ? <p className="text-negative">{failure}</p> : null}
+          {runActive ? null : (
+            <Button variant="ghost" size="sm" className="-ml-2" onClick={onDismissRun}>
+              Dismiss
+            </Button>
+          )}
+        </div>
+      ) : null}
       {current ? <p className="text-muted-foreground mt-3 text-sm">This session works in this project.</p> : null}
       {project.archived ? <p className="text-muted-foreground mt-3 text-sm">This project is archived.</p> : null}
     </SectionCard>

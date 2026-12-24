@@ -1,10 +1,10 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AutoDreamCard, DREAM_WARNING } from "@/app/components/dream";
 import { Rail } from "@/app/components/nav";
 import { resetUpdatesForTest } from "@/app/components/updates";
-import { Projects } from "@/app/screens/projects";
+import { DISMISSED_RUN_KEY, Projects } from "@/app/screens/projects";
 import { hrefOf, parseRoute } from "@/lib/router";
 
 /**
@@ -56,6 +56,8 @@ interface FakeOptions {
   preview?: Record<string, unknown>;
   /** Run states GET /host/dream/project answers, one per call, the last repeated. */
   runs?: unknown[];
+  /** What GET /host/dream says of the most recent auto dream failure. */
+  lastAutoFailure?: unknown;
 }
 
 function fakeHost(options: FakeOptions = {}) {
@@ -69,7 +71,7 @@ function fakeHost(options: FakeOptions = {}) {
       const method = init?.method ?? "GET";
       const body = init?.body ? JSON.parse(String(init.body)) : undefined;
       calls.push({ url, method, body });
-      if (url === "/host/dream" && method === "GET") return json(settings);
+      if (url === "/host/dream" && method === "GET") return json({ ...settings, lastAutoFailure: options.lastAutoFailure ?? null });
       if (url === "/host/dream/settings") {
         if ((init?.headers as Record<string, string> | undefined)?.["content-type"] !== "application/json") return json({ error: "Expected JSON" }, 415);
         const patch = body as Record<string, unknown>;
@@ -136,6 +138,10 @@ function fakeHost(options: FakeOptions = {}) {
 
 beforeEach(() => {
   resetUpdatesForTest();
+});
+
+afterEach(() => {
+  window.localStorage.removeItem(DISMISSED_RUN_KEY);
 });
 
 describe("the projects route", () => {
@@ -260,8 +266,71 @@ describe("dreaming a project", () => {
     expect((screen.getByRole("button", { name: "Dream Elmwood Garden" }) as HTMLButtonElement).disabled).toBe(true);
 
     await screen.findByText("Dreaming 3 of 12. 1 draft so far, waiting in Review.", {}, { timeout: 4000 });
-    await screen.findByText("Dreamed 12 sessions. 4 drafts wait in Review.", {}, { timeout: 4000 });
+    await screen.findByText("Read 12 sessions: 4 drafts in Review.", {}, { timeout: 4000 });
   }, 15_000);
+
+  it("keeps the finished run's outcome on the card, with why sessions failed, until it is dismissed", async () => {
+    const reason = "The claude command is not signed in, so the Claude CLI provider cannot run. Run claude auth login in a terminal, then try again.";
+    const finished = {
+      project: "elmwood-garden",
+      pid: 51,
+      provider: "claude-cli",
+      total: 1,
+      done: 1,
+      queued: 0,
+      startedAt: "2026-12-24T09:00:00.000Z",
+      finishedAt: "2026-12-24T09:00:02.000Z",
+      error: null,
+      failed: 1,
+      lastFailure: reason,
+    };
+    fakeHost({ runs: [{ run: finished, active: false }] });
+    const { unmount } = render(<Projects />);
+    await screen.findByText("Read 1 session: 0 drafts in Review.");
+    const failure = screen.getByText(`1 failed: ${reason}`);
+    expect(failure.className).toContain("text-negative");
+
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    await waitFor(() => expect(screen.queryByText("Read 1 session: 0 drafts in Review.")).toBeNull());
+    expect(screen.queryByText(`1 failed: ${reason}`)).toBeNull();
+
+    // Still dismissed on the next visit, and back for the next run.
+    unmount();
+    fakeHost({ runs: [{ run: finished, active: false }] });
+    const again = render(<Projects />);
+    await screen.findByText("Elmwood Garden");
+    await waitFor(() => expect(screen.queryByText("Read 1 session: 0 drafts in Review.")).toBeNull());
+    again.unmount();
+    fakeHost({ runs: [{ run: { ...finished, startedAt: "2026-12-24T10:00:00.000Z", failed: 0, lastFailure: null, queued: 2 }, active: false }] });
+    render(<Projects />);
+    await screen.findByText("Read 1 session: 2 drafts in Review.");
+  });
+
+  it("says when a run stopped short, and why", async () => {
+    fakeHost({
+      runs: [
+        {
+          run: {
+            project: "elmwood-garden",
+            pid: 51,
+            provider: "ollama",
+            total: 5,
+            done: 2,
+            queued: 1,
+            startedAt: "2026-12-24T09:00:00.000Z",
+            finishedAt: "2026-12-24T09:05:00.000Z",
+            error: "The silo could not be opened.",
+            failed: 1,
+            lastFailure: "Ollama at http://127.0.0.1:11434/api/chat answered 404. Is the model \"llama3.2\" pulled?",
+          },
+          active: false,
+        },
+      ],
+    });
+    render(<Projects />);
+    await screen.findByText("Read 2 sessions: 1 draft in Review. It stopped after 2 of 5: The silo could not be opened.");
+    expect(screen.getByText('1 failed: Ollama at http://127.0.0.1:11434/api/chat answered 404. Is the model "llama3.2" pulled?')).toBeTruthy();
+  });
 
   it("says when the provider cannot run, and offers no way to start", async () => {
     fakeHost({
@@ -277,6 +346,29 @@ describe("dreaming a project", () => {
 });
 
 describe("the auto dream card", () => {
+  it("shows the most recent auto dream failure as one plain line", async () => {
+    fakeHost({
+      lastAutoFailure: {
+        session: "4b2e7c1d-9a8f-4e6d-b5c4-3a2b1c0d9e8f",
+        at: "2026-12-23T18:40:00.000Z",
+        outcome: "failed:exit_1",
+        reason: "The claude command is not signed in, so the Claude CLI provider cannot run. Run claude auth login in a terminal, then try again.",
+      },
+    });
+    render(<AutoDreamCard />);
+    const line = await screen.findByText(
+      "The last auto dream that failed, on 2026-12-23: The claude command is not signed in, so the Claude CLI provider cannot run. Run claude auth login in a terminal, then try again.",
+    );
+    expect(line.tagName).toBe("P");
+  });
+
+  it("says nothing of failures when none is recorded", async () => {
+    fakeHost();
+    render(<AutoDreamCard />);
+    await screen.findByLabelText("Draft memories after each session");
+    expect(screen.queryByText(/The last auto dream that failed/)).toBeNull();
+  });
+
   it("starts off, with the warning right under the switch and the review sentence", async () => {
     fakeHost();
     render(<AutoDreamCard />);

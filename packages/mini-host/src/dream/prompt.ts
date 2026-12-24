@@ -23,12 +23,24 @@ export const DREAM_ALLOWED_TOOLS: readonly string[] = [
 ];
 
 /**
+ * The fixed opening line of every `claude -p` dream prompt. A transcript whose
+ * first owner turn starts with it is a dream run's own, never a session to
+ * dream or to mark ready for extraction (project.ts, run.ts).
+ */
+export const DREAM_PROMPT_OPENING = "Run the Reverie dream for exactly one finished session,";
+
+/** True when an owner turn is a dream run's prompt. */
+export function isDreamPrompt(text: string): boolean {
+  return text.trimStart().startsWith(DREAM_PROMPT_OPENING);
+}
+
+/**
  * The prompt for `claude -p`: the dream command's session mode, for exactly
  * one finished session, and nothing else (no consolidation pass).
  */
 export function claudeDreamPrompt(sessionId: string): string {
   return [
-    `Run the Reverie dream for exactly one finished session, ${sessionId}, and nothing else. Do not run the consolidation pass and do not touch any other session.`,
+    `${DREAM_PROMPT_OPENING} ${sessionId}, and nothing else. Do not run the consolidation pass and do not touch any other session.`,
     "",
     `1. Call memory_draft_context with { "job": "extract", "session": "${sessionId}" }. It hands over that session's notes and transcript turns, a page at a time.`,
     "2. Draft the memories worth keeping from that page, each with a quote copied exactly from it, and call memory_propose_draft with the target exactly as returned and your answer as draft.",

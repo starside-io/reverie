@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { tools as coreTools } from "@reverie/core";
-import { startMiniHost, type MiniHost } from "@reverie/mini-host";
+import { recordDreamRun, startMiniHost, type MiniHost } from "@reverie/mini-host";
 
 import { runHook, type DreamLauncher, type HookIo } from "../src/hook.js";
 
@@ -118,6 +118,15 @@ describe("SessionEnd and auto dream", () => {
   it("starts nothing and marks nothing for a run an auto dream started", async () => {
     const io = throwaway({ REVERIE_DREAMING: "1" });
     await setUp(io, { auto: true });
+    expect(await runHook("session-end", input("SessionEnd", io), io)).toBe(0);
+    expect(io.launches).toEqual([]);
+    expect(await ready(io)).toEqual([]);
+  });
+
+  it("marks nothing for a session a dream run was started under, even with the loop guard lost", async () => {
+    const io = throwaway();
+    await setUp(io, { auto: true });
+    await withHost(io, async (host) => recordDreamRun(host.store, SESSION));
     expect(await runHook("session-end", input("SessionEnd", io), io)).toBe(0);
     expect(io.launches).toEqual([]);
     expect(await ready(io)).toEqual([]);

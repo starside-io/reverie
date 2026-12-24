@@ -10,6 +10,7 @@ import {
   DREAMING_ENV,
   SESSION_ID_ENV,
   checkForUpdates,
+  dreamRunIds,
   gitRemoteOf,
   isDreaming,
   readDreamSettings,
@@ -51,7 +52,11 @@ import {
  *
  * The loop guard: a process an auto dream started carries REVERIE_DREAMING.
  * Under it no hook starts a dream, and session-end marks nothing, so a
- * headless dream run is never itself queued to be dreamed.
+ * headless dream run is never itself queued to be dreamed. Claude Code hands
+ * its hooks its own env, and the bootstrap hands it on, so the headless
+ * claude run's hooks see it. In case one does not, session-end also marks
+ * nothing for a session id a dream run was started under (`dream.runs` in
+ * host.db).
  *
  * Every hook reads Claude Code's hook JSON on stdin (session_id,
  * transcript_path, cwd, hook_event_name). Output is built in full and written
@@ -352,6 +357,8 @@ async function sessionEnd(io: HookIo, input: HookInput): Promise<string> {
 
   await withHost(io.env, async (host) => {
     if (host.config().incognito) return;
+    // A dream run's own session, under an env that lost the loop guard.
+    if (dreamRunIds(host.store).has(sessionId)) return;
     // Through the host, so core's listener does the marking: the pointer is
     // a path, and the transcript itself is never opened here.
     await host.publish("host.session.ended", {

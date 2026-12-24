@@ -7,12 +7,21 @@ import { afterEach, describe, expect, it } from "vitest";
 import { tools as coreTools } from "@reverie/core";
 
 import {
+  CLAUDE_SIGNED_OUT,
+  DREAM_REASON_MAX,
   PROJECT_DREAM_KEY,
+  claudeDreamPrompt,
+  claudeFailureReason,
   encodeClaudeFolder,
   findProjectSessions,
+  parseAuthStatus,
+  pendingProjectSessions,
+  providerProblem,
   readDreamLedger,
+  readDreamSettings,
   readProjectDream,
   recordDream,
+  recordDreamRun,
   runProjectDream,
   type ClaudeRunner,
 } from "../src/dream/index.js";
@@ -334,5 +343,170 @@ describe("the project routes", () => {
     expect(auditText(host)).not.toContain(folder);
 
     expect((await app.request("/host/projects/elmwood-garden/delete", { ...JSON_POST, body: "{}" })).status).toBe(404);
+  });
+});
+
+/** What a signed out claude says, as the owner's run wrote it. Invented wording in the same shape. */
+const SIGNED_OUT_ANSWER =
+  "Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again, or use `claude setup-token` and set CLAUDE_CODE_OAUTH_TOKEN for unattended jobs";
+
+const signedIn = async () => true;
+
+describe("a project dream that fails says why", () => {
+  it("records the provider's own words, counts the failure, and returns it from GET /host/dream/project", async () => {
+    const { host, projectsDir } = await world();
+    const runClaude: ClaudeRunner = async () => ({ code: 2, output: `Error: the planner MCP server ${"x".repeat(400)} did not answer` });
+    const result = await runProjectDream(host, "elmwood-garden", { projectsDir, claudePath: "/stub/claude", runClaude, claudeSignedIn: signedIn, pid: 4343 });
+    expect(result).toMatchObject({ ran: true, total: 3, failed: 2 });
+
+    const ledger = readDreamLedger(host.store);
+    const entry = ledger["a1000000-0000-4000-8000-000000000001"]!;
+    expect(entry).toMatchObject({ outcome: "failed:exit_2", via: "project" });
+    expect(entry.reason).toMatch(/^The claude command stopped with exit code 2: Error: the planner MCP server x+/);
+    expect(entry.reason!.length).toBeLessThanOrEqual(DREAM_REASON_MAX);
+    expect(entry.reason!.endsWith("...")).toBe(true);
+
+    const app = createApp(host, { projectDream: { projectsDir, claudePath: "/stub/claude", claudeSignedIn: signedIn, alive: () => false } });
+    const state = (await (await app.request("/host/dream/project")).json()) as { run: Record<string, unknown>; active: boolean };
+    expect(state.active).toBe(false);
+    expect(state.run).toMatchObject({ project: "elmwood-garden", total: 3, done: 3, queued: 0, failed: 2, lastFailure: entry.reason, error: null });
+
+    // Failed sessions are read again by the next dream.
+    expect((await pendingProjectSessions(host, "elmwood-garden", projectsDir)).map((session) => session.sessionId)).toEqual([
+      "a1000000-0000-4000-8000-000000000001",
+      "a1000000-0000-4000-8000-000000000002",
+    ]);
+  });
+
+  it("maps a sign-in failure at run time to the sign-in message, and stops there with the rest still to dream", async () => {
+    const { host, projectsDir } = await world();
+    const runs: string[][] = [];
+    const runClaude: ClaudeRunner = async (_claude, args) => {
+      runs.push(args);
+      return { code: 1, output: SIGNED_OUT_ANSWER };
+    };
+    const result = await runProjectDream(host, "elmwood-garden", { projectsDir, claudePath: "/stub/claude", runClaude, claudeSignedIn: signedIn });
+    expect(result).toMatchObject({ ran: true, total: 3, failed: 1, lastFailure: CLAUDE_SIGNED_OUT });
+    expect(runs).toHaveLength(1);
+    expect(readProjectDream(host.store, new Date(), () => false).run).toMatchObject({
+      done: 1,
+      total: 3,
+      failed: 1,
+      lastFailure: CLAUDE_SIGNED_OUT,
+      error: CLAUDE_SIGNED_OUT,
+    });
+    expect(readDreamLedger(host.store)["a1000000-0000-4000-8000-000000000001"]).toMatchObject({ outcome: "failed:exit_1", reason: CLAUDE_SIGNED_OUT });
+
+    // Once signed in, the same session is picked up again.
+    const ok: ClaudeRunner = async () => ({ code: 0 });
+    expect(await runProjectDream(host, "elmwood-garden", { projectsDir, claudePath: "/stub/claude", runClaude: ok, claudeSignedIn: signedIn })).toMatchObject({
+      ran: true,
+      total: 3,
+      failed: 0,
+    });
+  });
+
+  it("says why a claude run failed, in words", () => {
+    expect(claudeFailureReason({ code: 1, output: SIGNED_OUT_ANSWER })).toBe(CLAUDE_SIGNED_OUT);
+    expect(claudeFailureReason({ code: 1, output: "Invalid API key · Please run /login" })).toBe(CLAUDE_SIGNED_OUT);
+    expect(claudeFailureReason({ code: 143, timedOut: true })).toBe("The claude command took longer than 15 minutes and was stopped.");
+    expect(claudeFailureReason({ code: 1, error: "spawn /stub/claude ENOENT" })).toBe("The claude command stopped with exit code 1: spawn /stub/claude ENOENT");
+    expect(claudeFailureReason({ code: 3 })).toBe("The claude command stopped with exit code 3 and said nothing.");
+  });
+
+  it("ends the run the host claimed, saying why, when the provider cannot run in the dream's own process", async () => {
+    const { host, projectsDir } = await world();
+    host.store.writeValue(PROJECT_DREAM_KEY, {
+      project: "elmwood-garden",
+      pid: 6161,
+      provider: "claude-cli",
+      total: 3,
+      done: 0,
+      queued: 0,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      error: null,
+    });
+    const result = await runProjectDream(host, "elmwood-garden", { projectsDir, claudePath: "/stub/claude", claudeSignedIn: async () => false, pid: 6161 });
+    expect(result).toEqual({ ran: false, reason: CLAUDE_SIGNED_OUT });
+    const run = readProjectDream(host.store, new Date(), () => false).run!;
+    expect(run.error).toBe(CLAUDE_SIGNED_OUT);
+    expect(run.finishedAt).not.toBeNull();
+  });
+});
+
+describe("checking the claude CLI is signed in before a dream", () => {
+  it("reads claude auth status's JSON", () => {
+    expect(parseAuthStatus('{\n  "loggedIn": false,\n  "authMethod": "none"\n}\n')).toBe(false);
+    expect(parseAuthStatus('{"loggedIn": true, "authMethod": "claude.ai"}')).toBe(true);
+    expect(parseAuthStatus("Usage: claude auth [command]")).toBeNull();
+  });
+
+  it("flags a signed out claude, and passes with a token in the dream's env or when it cannot tell", async () => {
+    const { host, projectsDir } = await world();
+    const settings = readDreamSettings(host.store);
+    const asked: Array<{ claude: string; env: NodeJS.ProcessEnv }> = [];
+    const signedOut = async (claude: string, env: NodeJS.ProcessEnv) => {
+      asked.push({ claude, env });
+      return false;
+    };
+    expect(await providerProblem(host, settings, {}, { claudePath: "/stub/claude", signedIn: signedOut })).toBe(CLAUDE_SIGNED_OUT);
+    expect(CLAUDE_SIGNED_OUT).toBe(
+      "The claude command is not signed in, so the Claude CLI provider cannot run. Run claude auth login in a terminal, then try again.",
+    );
+    expect(asked).toEqual([{ claude: "/stub/claude", env: {} }]);
+
+    expect(await providerProblem(host, settings, { CLAUDE_CODE_OAUTH_TOKEN: "invented-token" }, { claudePath: "/stub/claude", signedIn: signedOut })).toBeNull();
+    expect(await providerProblem(host, settings, { ANTHROPIC_API_KEY: "invented-key" }, { claudePath: "/stub/claude", signedIn: signedOut })).toBeNull();
+    expect(asked).toHaveLength(1);
+    expect(await providerProblem(host, settings, {}, { claudePath: "/stub/claude", signedIn: async () => true })).toBeNull();
+    expect(await providerProblem(host, settings, {}, { claudePath: "/stub/claude", signedIn: async () => null })).toBeNull();
+
+    // The confirm dialog reads it from the preview, and a start is refused.
+    const app = createApp(host, { projectDream: { projectsDir, claudePath: "/stub/claude", claudeSignedIn: async () => false, launch: () => 7171 } });
+    expect(await (await app.request("/host/projects/elmwood-garden/dream")).json()).toMatchObject({ problem: CLAUDE_SIGNED_OUT, sessions: 3 });
+    const refused = await app.request("/host/projects/elmwood-garden/dream", { ...JSON_POST, body: "{}" });
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toEqual({ error: CLAUDE_SIGNED_OUT });
+  });
+});
+
+describe("a dream run's own transcripts", () => {
+  /** An invented transcript of a dream run: its first owner turn is the dream prompt. */
+  function dreamTranscript(projectsDir: string, cwd: string, sessionId: string): void {
+    const folder = join(projectsDir, encodeClaudeFolder(cwd));
+    mkdirSync(folder, { recursive: true });
+    const lines = [
+      { type: "user", cwd, sessionId, message: { role: "user", content: claudeDreamPrompt("a1000000-0000-4000-8000-000000000001") }, timestamp: "2026-12-20T10:00:00.000Z" },
+      {
+        type: "assistant",
+        cwd,
+        sessionId,
+        message: { role: "assistant", content: [{ type: "text", text: SIGNED_OUT_ANSWER }] },
+        timestamp: "2026-12-20T10:00:01.000Z",
+      },
+    ];
+    writeFileSync(join(folder, `${sessionId}.jsonl`), `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`);
+  }
+
+  it("are never taken for a project's sessions: by the prompt they open with, or by a recorded run id", async () => {
+    const { host, projectsDir, folder } = await world();
+    dreamTranscript(projectsDir, folder, "d4000000-0000-4000-8000-000000000001");
+    // One a run was started under, whatever it opens with.
+    transcript(projectsDir, folder, "d4000000-0000-4000-8000-000000000002", "2026-12-21");
+    recordDreamRun(host.store, "d4000000-0000-4000-8000-000000000002");
+
+    const all = await findProjectSessions("elmwood-garden", host.store.listLocalPaths(), projectsDir);
+    expect(all.map((session) => session.sessionId)).not.toContain("d4000000-0000-4000-8000-000000000001");
+    expect(all.map((session) => session.sessionId)).toContain("d4000000-0000-4000-8000-000000000002");
+
+    const pending = await pendingProjectSessions(host, "elmwood-garden", projectsDir);
+    expect(pending.map((session) => session.sessionId)).toEqual([
+      "a1000000-0000-4000-8000-000000000001",
+      "a1000000-0000-4000-8000-000000000002",
+      "a1000000-0000-4000-8000-000000000003",
+    ]);
+    const app = createApp(host, { projectDream: { projectsDir, claudePath: "/stub/claude", claudeSignedIn: signedIn } });
+    expect(await (await app.request("/host/projects/elmwood-garden/dream")).json()).toMatchObject({ sessions: 3 });
   });
 });

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 
-import { dream, type DreamProvider, type DreamSettings } from "@/client";
+import { dream, type AutoDreamFailure, type DreamProvider, type DreamSettings } from "@/client";
 import { NativeSelect } from "@/app/components/fields";
 import { SectionCard } from "@/ds/section-card";
 import { Button } from "@/ui/button";
@@ -11,7 +11,8 @@ import { Label } from "@/ui/label";
  * Auto dream, on the Settings screen: the switch, the warning that comes
  * with it, the provider, and Ollama's endpoint and model when Ollama is the
  * one. The settings are the host's (/host/dream), not the module's. Off until
- * the owner turns it on. Plain text and native controls: no chip, no dot.
+ * the owner turns it on. The most recent auto dream that failed, if any, is
+ * one plain line saying why. Plain text and native controls: no chip, no dot.
  */
 
 /** The warning's first sentence, repeated wherever a dream is started. */
@@ -32,12 +33,14 @@ export function AutoDreamCard() {
   const [saved, setSaved] = useState(false);
   const [url, setUrl] = useState("");
   const [model, setModel] = useState("");
+  const [lastFailure, setLastFailure] = useState<AutoDreamFailure | null>(null);
 
   useEffect(() => {
     void dream
       .settings()
       .then((loaded) => {
         setSettings(loaded);
+        setLastFailure(loaded.lastAutoFailure ?? null);
         setUrl(loaded.ollamaUrl);
         setModel(loaded.ollamaModel ?? "");
       })
@@ -137,6 +140,12 @@ export function AutoDreamCard() {
           ) : null}
 
           {error ? <p className="text-negative pl-6 text-sm">{error}</p> : null}
+
+          {lastFailure ? (
+            <p className="text-negative pl-6 text-sm">
+              The last auto dream that failed, on {lastFailure.at.slice(0, 10)}: {lastFailure.reason}
+            </p>
+          ) : null}
 
           <p className="text-muted-foreground pl-6 text-sm">
             Drafts still go to Review, and nothing is kept until you say yes there.

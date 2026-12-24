@@ -730,7 +730,7 @@ async function autoDream(argv: string[], io: Io): Promise<number> {
     );
     if (outcomes.length === 0) io.out("Auto dream is off, or nothing was waiting.\n");
     for (const entry of outcomes) {
-      io.out(`${entry.session}  ${entry.outcome}${entry.queued !== undefined ? `, ${entry.queued} queued for review` : ""}\n`);
+      io.out(`${entry.session}  ${entry.outcome}${entry.queued !== undefined ? `, ${entry.queued} queued for review` : ""}${entry.reason ? `: ${entry.reason}` : ""}\n`);
     }
     return 0;
   });
@@ -756,7 +756,7 @@ async function projectDream(argv: string[], io: Io): Promise<number> {
       ...(io.dream?.claudePath === undefined ? {} : { claudePath: io.dream.claudePath }),
       ...(io.dream?.runClaude ? { runClaude: io.dream.runClaude } : {}),
       onSession: (entry, at, total) => {
-        io.out(`${at + 1}/${total}  ${entry.session}  ${entry.outcome}${entry.queued ? `, ${entry.queued} queued for review` : ""}\n`);
+        io.out(`${at + 1}/${total}  ${entry.session}  ${entry.outcome}${entry.queued ? `, ${entry.queued} queued for review` : ""}${entry.reason ? `: ${entry.reason}` : ""}\n`);
       },
     });
     if (!result.ran) {
@@ -768,6 +768,7 @@ async function projectDream(argv: string[], io: Io): Promise<number> {
         ? `No session of ${slug} is left to dream.\n`
         : `Read ${result.total} ${result.total === 1 ? "session" : "sessions"} of ${slug}: ${result.queued} ${result.queued === 1 ? "draft" : "drafts"} wait in review.\n`,
     );
+    if (result.failed > 0) io.out(`${result.failed} failed: ${result.lastFailure ?? "no reason was given."}\n`);
     return 0;
   });
 }

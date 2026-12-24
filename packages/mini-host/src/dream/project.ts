@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { open, readdir, stat } from "node:fs/promises";
 import { statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
@@ -9,10 +10,17 @@ import { loopbackUrl } from "../models/endpoint.js";
 import type { HostStore } from "../ports/host-store.js";
 import { claudeConfigDir, findClaude } from "../updates.js";
 import { processAlive } from "../host-lock.js";
+import { isDreamPrompt } from "./prompt.js";
 import {
   CLAUDE_DREAM_TIMEOUT_MS,
+  CLAUDE_SIGNED_OUT,
   DREAM_LEDGER_KEY,
   dreamClaimed,
+  dreamRunIds,
+  errorReason,
+  isDreamFailure,
+  outcomeReason,
+  ownerTurnText,
   readDreamLedger,
   recordDream,
   type DreamDeps,
@@ -35,6 +43,10 @@ import { readDreamSettings, type DreamSettings } from "./settings.js";
  * digit written as "-", so only the folders whose name starts with a
  * project folder's are opened. Transcripts are read here and never copied.
  *
+ * A dream run's own transcript is never one of the sessions: one whose id a
+ * dream run was started under (`dream.runs`), or whose first owner turn is
+ * the dream prompt, is left out.
+ *
  * Sessions already in the dream ledger (run.ts, `dream.attempted`) with an
  * outcome that settled them are left out; one that failed, or that auto dream
  * skipped for want of a project or a folder, is read again. Oldest first.
@@ -44,6 +56,8 @@ import { readDreamSettings, type DreamSettings } from "./settings.js";
  * how many drafts went to review, and the pid of the process doing it. The
  * host starts that process detached (`reverie dream --project <slug>`, with
  * REVERIE_DREAMING=1, the hook's mechanism), and the UI reads the value.
+ * A session that fails is counted in the run, with the last reason in words,
+ * so the Projects card can say why after the run ends.
  */
 
 /** The host.db value that holds the project dream under way, or the last one. */
@@ -64,7 +78,7 @@ const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
  * for want of a project or a folder, a claim that never finished) is tried
  * again by the next project dream.
  */
-const SETTLED = new Set(["ran", "drafted", "nothing", "skipped:short", "skipped:no_signal"]);
+const SETTLED = new Set(["ran", "drafted", "nothing", "skipped:short", "skipped:no_signal", "skipped:dream_run"]);
 
 export interface ProjectSession {
   sessionId: string;
@@ -90,6 +104,10 @@ export interface ProjectDreamRun {
   finishedAt: string | null;
   /** Why it stopped short, in words, when it did. */
   error: string | null;
+  /** Sessions that failed: the provider failed, or its answer was empty or not a draft. */
+  failed: number;
+  /** Why the last of those failed, in words. */
+  lastFailure: string | null;
 }
 
 /** The run as the UI reads it: the stored value, and whether it is still going. */
@@ -108,28 +126,34 @@ export function encodeClaudeFolder(folder: string): string {
   return folder.replace(/[^a-zA-Z0-9]/g, "-");
 }
 
-/** The folder a transcript worked in and the first time it carries, from its first lines. */
-export async function transcriptHead(path: string): Promise<{ cwd: string | null; startedAt: string | null }> {
+/**
+ * The folder a transcript worked in, the first time it carries, and whether
+ * it is a dream run's own (its first owner turn is the dream prompt), from
+ * its first lines.
+ */
+export async function transcriptHead(path: string): Promise<{ cwd: string | null; startedAt: string | null; dreamRun: boolean }> {
   const handle = await open(path, "r");
   try {
     const buffer = Buffer.alloc(HEAD_BYTES);
     const { bytesRead } = await handle.read(buffer, 0, HEAD_BYTES, 0);
     let cwd: string | null = null;
     let startedAt: string | null = null;
+    let firstTurn: string | null = null;
     for (const line of buffer.subarray(0, bytesRead).toString("utf8").split("\n")) {
-      if (cwd !== null && startedAt !== null) break;
-      if (!line.includes('"cwd"') && !line.includes('"timestamp"')) continue;
+      if (cwd !== null && startedAt !== null && firstTurn !== null) break;
+      if (!line.includes('"cwd"') && !line.includes('"timestamp"') && !line.includes('"user"')) continue;
       try {
         const parsed = JSON.parse(line) as { cwd?: unknown; timestamp?: unknown };
         if (cwd === null && typeof parsed.cwd === "string" && isAbsolute(parsed.cwd)) cwd = parsed.cwd;
         if (startedAt === null && typeof parsed.timestamp === "string" && !Number.isNaN(Date.parse(parsed.timestamp))) {
           startedAt = new Date(parsed.timestamp).toISOString();
         }
+        if (firstTurn === null) firstTurn = ownerTurnText(parsed);
       } catch {
         // A cut or broken line: the next one may do.
       }
     }
-    return { cwd, startedAt };
+    return { cwd, startedAt, dreamRun: firstTurn !== null && isDreamPrompt(firstTurn) };
   } finally {
     await handle.close();
   }
@@ -144,12 +168,16 @@ export function settledInLedger(ledger: DreamLedger, sessionId: string): boolean
 /**
  * Every Claude Code session of one project on this machine, oldest first,
  * settled ones included. `localPaths` is every registered folder, so a
- * session in a folder another project holds more closely is left to it.
+ * session in a folder another project holds more closely is left to it. A
+ * dream run's own transcript is never one: its id is in `exclude` (the ids
+ * dream runs were started under), or its first owner turn is the dream
+ * prompt.
  */
 export async function findProjectSessions(
   slug: string,
   localPaths: ReadonlyArray<{ project: string; path: string }>,
   projectsDir: string,
+  options: { exclude?: ReadonlySet<string> } = {},
 ): Promise<ProjectSession[]> {
   const folders = localPaths
     .filter((entry) => entry.project === slug)
@@ -179,11 +207,11 @@ export async function findProjectSessions(
     }
     for (const name of files) {
       const sessionId = name.slice(0, -".jsonl".length);
-      if (!SESSION_ID.test(sessionId)) continue;
+      if (!SESSION_ID.test(sessionId) || options.exclude?.has(sessionId)) continue;
       const path = join(dir, name);
       try {
         const head = await transcriptHead(path);
-        if (head.cwd === null) continue;
+        if (head.cwd === null || head.dreamRun) continue;
         const holder = coreTools.shared.longestPathMatch(localPaths, head.cwd);
         if (holder?.project !== slug) continue;
         const startedAt = head.startedAt ?? (await stat(path)).mtime.toISOString();
@@ -204,19 +232,82 @@ export async function pendingProjectSessions(
   projectsDir: string,
 ): Promise<ProjectSession[]> {
   const ledger = readDreamLedger(host.store);
-  const sessions = await findProjectSessions(slug, host.store.listLocalPaths(), projectsDir);
+  const sessions = await findProjectSessions(slug, host.store.listLocalPaths(), projectsDir, { exclude: dreamRunIds(host.store) });
   return sessions.filter((session) => !settledInLedger(ledger, session.sessionId));
 }
 
 /**
- * Why the configured provider cannot run, in words, or null when it can.
- * Checked before a run starts and again by the run itself.
+ * Whether the claude command is signed in: true, false, or null when it
+ * cannot tell (an older claude, a slow one, an answer that is not JSON).
  */
-export function providerProblem(host: MiniHost, settings: DreamSettings, env: NodeJS.ProcessEnv, claudePath?: string | null): string | null {
+export type ClaudeSignedIn = (claudePath: string, env: NodeJS.ProcessEnv) => Promise<boolean | null>;
+
+/** How long `claude auth status` may take. Starting value. */
+export const CLAUDE_AUTH_TIMEOUT_MS = 5000;
+
+/** How long an answer from `claude auth status` is reused. Starting value. */
+export const CLAUDE_AUTH_CACHE_MS = 30_000;
+
+/** The env vars that sign a headless claude run in without `claude auth login`. */
+export const CLAUDE_TOKEN_ENV = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"] as const;
+
+/** The answer of `claude auth status`, read: loggedIn as it says, or null when it is not that JSON. */
+export function parseAuthStatus(text: string): boolean | null {
+  try {
+    const parsed = JSON.parse(text.trim()) as { loggedIn?: unknown } | null;
+    return typeof parsed?.loggedIn === "boolean" ? parsed.loggedIn : null;
+  } catch {
+    return null;
+  }
+}
+
+const authCache = new Map<string, { at: number; signedIn: boolean | null }>();
+
+/** Runs `claude auth status`, with a short timeout, its answer reused for a while so a GET stays fast. */
+export const claudeSignedIn: ClaudeSignedIn = (claudePath, env) => {
+  const cached = authCache.get(claudePath);
+  if (cached && Date.now() - cached.at < CLAUDE_AUTH_CACHE_MS) return Promise.resolve(cached.signedIn);
+  return new Promise((resolve) => {
+    execFile(claudePath, ["auth", "status"], { env, timeout: CLAUDE_AUTH_TIMEOUT_MS, maxBuffer: 64 * 1024 }, (_error, stdout) => {
+      // A signed out claude may exit non-zero: the JSON still says.
+      const signedIn = parseAuthStatus(String(stdout ?? ""));
+      authCache.set(claudePath, { at: Date.now(), signedIn });
+      resolve(signedIn);
+    });
+  });
+};
+
+/** For a test: forgets every cached `claude auth status` answer. */
+export function resetClaudeAuthCache(): void {
+  authCache.clear();
+}
+
+export interface ProviderCheck {
+  /** For a test: where claude is, or null for none. Defaults to findClaude. */
+  claudePath?: string | null;
+  /** For a test: whether claude is signed in. Defaults to claudeSignedIn. */
+  signedIn?: ClaudeSignedIn;
+}
+
+/**
+ * Why the configured provider cannot run, in words, or null when it can.
+ * Checked before a run starts and again by the run itself. For the claude
+ * CLI: it must be there, and signed in, unless the env the dream runs with
+ * carries a token that signs it in.
+ */
+export async function providerProblem(
+  host: MiniHost,
+  settings: DreamSettings,
+  env: NodeJS.ProcessEnv,
+  check: ProviderCheck = {},
+): Promise<string | null> {
   if (host.config().incognito) return "Incognito is on, so no session is read. Turn it off in Settings first.";
   if (settings.provider === "claude-cli") {
-    const claude = claudePath === undefined ? findClaude(env) : claudePath;
-    return claude ? null : "The claude command was not found on this machine, so the Claude CLI provider cannot run.";
+    const claude = check.claudePath === undefined ? findClaude(env) : check.claudePath;
+    if (!claude) return "The claude command was not found on this machine, so the Claude CLI provider cannot run.";
+    if (CLAUDE_TOKEN_ENV.some((name) => (env[name]?.trim() ?? "").length > 0)) return null;
+    const signedIn = await (check.signedIn ?? claudeSignedIn)(claude, env).catch(() => null);
+    return signedIn === false ? CLAUDE_SIGNED_OUT : null;
   }
   try {
     loopbackUrl(settings.ollamaUrl);
@@ -241,6 +332,8 @@ function runOf(value: unknown): ProjectDreamRun | null {
     startedAt: run.startedAt,
     finishedAt: typeof run.finishedAt === "string" ? run.finishedAt : null,
     error: typeof run.error === "string" ? run.error : null,
+    failed: typeof run.failed === "number" ? run.failed : 0,
+    lastFailure: typeof run.lastFailure === "string" ? run.lastFailure : null,
   };
 }
 
@@ -269,7 +362,7 @@ function patchRun(store: HostStore, patch: Partial<ProjectDreamRun>): void {
  */
 export function claimProjectDream(
   store: HostStore,
-  run: Omit<ProjectDreamRun, "done" | "queued" | "finishedAt" | "error">,
+  run: Omit<ProjectDreamRun, "done" | "queued" | "finishedAt" | "error" | "failed" | "lastFailure">,
   options: { now?: Date; alive?: (pid: number) => boolean; self?: number } = {},
 ): { claimed: true } | { claimed: false; holder: ProjectDreamRun } {
   const now = options.now ?? new Date();
@@ -282,7 +375,7 @@ export function claimProjectDream(
       holder = existing;
       return {};
     }
-    return { [PROJECT_DREAM_KEY]: { ...run, done: 0, queued: 0, finishedAt: null, error: null } };
+    return { [PROJECT_DREAM_KEY]: { ...run, done: 0, queued: 0, finishedAt: null, error: null, failed: 0, lastFailure: null } };
   });
   return holder ? { claimed: false, holder } : { claimed: true };
 }
@@ -328,6 +421,8 @@ function folderFor(session: ProjectSession, folders: string[]): string | null {
 }
 
 export interface ProjectDreamDeps extends DreamDeps {
+  /** For a test: whether claude is signed in. Defaults to claudeSignedIn. */
+  claudeSignedIn?: ClaudeSignedIn;
   /** Claude Code's projects folder. Defaults to claudeProjectsDir(env). */
   projectsDir?: string;
   /** For a test: whether a pid is alive. */
@@ -339,7 +434,7 @@ export interface ProjectDreamDeps extends DreamDeps {
 }
 
 export type ProjectDreamResult =
-  | { ran: true; total: number; outcomes: DreamOutcome[]; queued: number }
+  | { ran: true; total: number; outcomes: DreamOutcome[]; queued: number; failed: number; lastFailure: string | null }
   | { ran: false; reason: string };
 
 /**
@@ -359,8 +454,15 @@ export async function runProjectDream(host: MiniHost, slug: string, deps: Projec
   if (!project) return { ran: false, reason: `No project ${slug}.` };
 
   const settings = readDreamSettings(host.store);
-  const problem = providerProblem(host, settings, env, deps.claudePath);
-  if (problem !== null) return { ran: false, reason: problem };
+  const problem = await providerProblem(host, settings, env, {
+    ...(deps.claudePath === undefined ? {} : { claudePath: deps.claudePath }),
+    ...(deps.claudeSignedIn ? { signedIn: deps.claudeSignedIn } : {}),
+  });
+  if (problem !== null) {
+    // The host claimed the run for this process: it ends here, and says why.
+    stopClaimedRun(host.store, slug, self, problem, now());
+    return { ran: false, reason: problem };
+  }
 
   const claim = claimProjectDream(
     host.store,
@@ -374,25 +476,46 @@ export async function runProjectDream(host: MiniHost, slug: string, deps: Projec
   const outcomes: DreamOutcome[] = [];
   let queued = 0;
   let total = 0;
+  let failed = 0;
+  let lastFailure: string | null = null;
   try {
     const sessions = await pendingProjectSessions(host, slug, deps.projectsDir ?? claudeProjectsDir(env));
     total = sessions.length;
     patchRun(host.store, { total });
     const folders = host.store.listLocalPaths(slug).map((entry) => entry.path);
 
+    let stopped: string | null = null;
     for (const [index, session] of sessions.entries()) {
       const outcome = await dreamProjectSession(host, session, folders, settings, deps);
       outcomes.push(outcome);
       queued += outcome.queued ?? 0;
-      patchRun(host.store, { done: index + 1, queued });
+      if (isDreamFailure(outcome.outcome)) {
+        failed += 1;
+        lastFailure = outcome.reason ?? outcomeReason(outcome.outcome);
+      }
+      patchRun(host.store, { done: index + 1, queued, failed, lastFailure });
       deps.onSession?.(outcome, index, total);
+      // Signed out: every other session would fail the same way. They stay to dream once it is signed in.
+      if (outcome.reason === CLAUDE_SIGNED_OUT) {
+        stopped = CLAUDE_SIGNED_OUT;
+        break;
+      }
     }
-    patchRun(host.store, { finishedAt: now().toISOString() });
+    patchRun(host.store, { finishedAt: now().toISOString(), ...(stopped ? { error: stopped } : {}) });
   } catch (error) {
     patchRun(host.store, { finishedAt: now().toISOString(), error: error instanceof Error ? error.message : String(error) });
     throw error;
   }
-  return { ran: true, total, outcomes, queued };
+  return { ran: true, total, outcomes, queued, failed, lastFailure };
+}
+
+/** Ends the run the host claimed for this process, before any session, saying why. */
+function stopClaimedRun(store: HostStore, project: string, pid: number, error: string, at: Date): void {
+  store.updateValues([PROJECT_DREAM_KEY], (current) => {
+    const run = runOf(current[PROJECT_DREAM_KEY]);
+    if (!run || run.project !== project || (run.pid !== null && run.pid !== pid) || run.finishedAt !== null) return {};
+    return { [PROJECT_DREAM_KEY]: { ...run, finishedAt: at.toISOString(), error } };
+  });
 }
 
 async function dreamProjectSession(
@@ -416,14 +539,14 @@ async function dreamProjectSession(
   let outcome: DreamOutcome;
   try {
     outcome = await dreamClaimed(host, id, folder, settings, deps);
-  } catch {
-    outcome = { session: id, outcome: "failed:error" };
+  } catch (error) {
+    outcome = { session: id, outcome: "failed:error", reason: errorReason(error) };
   }
   // The claude CLI does not say how many it queued: the review queue does.
   if (outcome.queued === undefined) {
     outcome = { ...outcome, queued: Math.max(0, host.store.listProposals("pending").length - pendingBefore) };
   }
   if (marked) await coreTools.shared.clearReadyForExtraction(host.ports, id);
-  recordDream(host.store, id, outcome.outcome, at());
+  recordDream(host.store, id, outcome.outcome, at(), { reason: outcome.reason ?? null, via: "project" });
   return outcome;
 }

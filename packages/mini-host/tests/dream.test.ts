@@ -12,7 +12,11 @@ import {
   DREAM_MIN_TURNS,
   assessSession,
   claimDream,
+  CLAUDE_SIGNED_OUT,
   claudeDreamArgs,
+  claudeDreamPrompt,
+  dreamRunIds,
+  recordDreamRun,
   isDreaming,
   parseDraftAnswer,
   readDreamLedger,
@@ -136,6 +140,7 @@ describe("the auto dream settings routes", () => {
       provider: "claude-cli",
       ollamaUrl: "http://127.0.0.1:11434",
       ollamaModel: null,
+      lastAutoFailure: null,
     });
     expect(readDreamSettingsFile(host.hostPath).auto).toBe(false);
   });
@@ -240,7 +245,11 @@ describe("the claude CLI provider", () => {
 
     const first = await runAutoDream(host, { mode: "session", sessionId, folder: project }, { claudePath: "/stub/claude", runClaude });
     expect(first).toEqual([{ session: sessionId, outcome: "ran" }]);
-    expect(runs).toEqual([{ claude: "/stub/claude", args: claudeDreamArgs(sessionId), cwd: project }]);
+    // No transcript kept, under a session id recorded first.
+    const runId = runs[0]!.args[runs[0]!.args.indexOf("--session-id") + 1]!;
+    expect(runs).toEqual([{ claude: "/stub/claude", args: claudeDreamArgs(sessionId, runId), cwd: project }]);
+    expect(runs[0]!.args).toContain("--no-session-persistence");
+    expect(dreamRunIds(host.store).has(runId)).toBe(true);
     const [flag, prompt, allowed, tools] = runs[0]!.args;
     expect(flag).toBe("-p");
     expect(prompt).toContain(`"session": "${sessionId}"`);
@@ -345,7 +354,7 @@ describe("the Ollama provider, against a fake local server", () => {
 
   it("queues nothing for an empty answer, and the session keeps waiting", async () => {
     const { outcomes, ready, pending, sessionId } = await ollamaWorld("");
-    expect(outcomes).toEqual([{ session: sessionId, outcome: "empty", queued: 0 }]);
+    expect(outcomes).toEqual([{ session: sessionId, outcome: "empty", queued: 0, reason: "The model gave an empty answer." }]);
     expect(pending).toEqual([]);
     expect(ready).toContain(sessionId);
   });
@@ -353,7 +362,7 @@ describe("the Ollama provider, against a fake local server", () => {
   it("queues nothing for an answer that is not the draft the schema asks for", async () => {
     for (const content of ["Sure! Here are the memories I found.", JSON.stringify({ memories: [] }), JSON.stringify({ candidates: [{ kind: "rumour" }] })]) {
       const { outcomes, ready, pending, sessionId } = await ollamaWorld(content);
-      expect(outcomes).toEqual([{ session: sessionId, outcome: "invalid", queued: 0 }]);
+      expect(outcomes).toEqual([{ session: sessionId, outcome: "invalid", queued: 0, reason: "The model's answer was not the draft asked for." }]);
       expect(pending).toEqual([]);
       expect(ready).toContain(sessionId);
     }
@@ -381,7 +390,61 @@ describe("the Ollama provider, against a fake local server", () => {
         return new Response("{}");
       }) as typeof fetch },
     );
-    expect(outcomes).toEqual([{ session: setup.sessionId, outcome: "failed:provider", queued: 0 }]);
+    expect(outcomes).toEqual([{ session: setup.sessionId, outcome: "failed:provider", queued: 0, reason: expect.stringContaining("models.example.test") }]);
     expect(fetched).toBe(0);
+  });
+});
+
+describe("auto dream and a dream run's own sessions", () => {
+  it("never dreams a waiting session that is a dream run's own, and takes it off the waiting list", async () => {
+    const { host, dir, project, sessionId } = await world();
+    turnOn(host, {});
+    // Marked by a hook that lost the loop guard: one by the prompt it opens with, one by its recorded id.
+    const byPrompt = "d4000000-0000-4000-8000-000000000001";
+    const byId = "d4000000-0000-4000-8000-000000000002";
+    const promptTranscript = join(dir, "transcripts", `${byPrompt}.jsonl`);
+    writeTranscript(promptTranscript, project, [claudeDreamPrompt(sessionId), ...LONG_SESSION]);
+    await host.publish("host.session.ended", { sessionId: byPrompt, transcriptPath: promptTranscript });
+    const idTranscript = join(dir, "transcripts", `${byId}.jsonl`);
+    writeTranscript(idTranscript, project, LONG_SESSION);
+    await host.publish("host.session.ended", { sessionId: byId, transcriptPath: idTranscript });
+    recordDreamRun(host.store, byId);
+
+    const runs: string[][] = [];
+    const runClaude: ClaudeRunner = async (_claude, args) => {
+      runs.push(args);
+      return { code: 0 };
+    };
+    const outcomes = await runAutoDream(host, { mode: "pending" }, { claudePath: "/stub/claude", runClaude });
+    expect(outcomes).toEqual([
+      { session: byId, outcome: "skipped:dream_run" },
+      { session: byPrompt, outcome: "skipped:dream_run" },
+      { session: sessionId, outcome: "ran" },
+    ]);
+    expect(runs).toHaveLength(1);
+    expect(runs[0]![1]).toContain(sessionId);
+    const ready = await coreTools.shared.readyForExtraction(host.ports);
+    expect(ready).not.toContain(byPrompt);
+    expect(ready).not.toContain(byId);
+    expect(readDreamLedger(host.store)[byPrompt]?.outcome).toBe("skipped:dream_run");
+  });
+});
+
+describe("auto dream failures", () => {
+  it("record why in the ledger, and GET /host/dream shows the most recent one", async () => {
+    const { host, project, sessionId } = await world();
+    turnOn(host, { provider: "claude-cli" });
+    const runClaude: ClaudeRunner = async () => ({ code: 1, output: "Failed to authenticate: this login reached its time limit." });
+    expect(await runAutoDream(host, { mode: "session", sessionId, folder: project }, { claudePath: "/stub/claude", runClaude })).toEqual([
+      { session: sessionId, outcome: "failed:exit_1", reason: CLAUDE_SIGNED_OUT },
+    ]);
+    const entry = readDreamLedger(host.store)[sessionId]!;
+    expect(entry).toMatchObject({ outcome: "failed:exit_1", reason: CLAUDE_SIGNED_OUT, via: "auto" });
+
+    const app = createApp(host);
+    expect(await (await app.request("/host/dream")).json()).toMatchObject({
+      auto: true,
+      lastAutoFailure: { session: sessionId, at: entry.at, outcome: "failed:exit_1", reason: CLAUDE_SIGNED_OUT },
+    });
   });
 });
